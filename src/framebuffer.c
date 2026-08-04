@@ -23,6 +23,21 @@ static C3D_RenderTarget *s_fbo_gc_targets[NOVA_FBO_FRAME_SLOTS][NOVA_FBO_GC_TARG
 static int s_fbo_gc_count[NOVA_FBO_FRAME_SLOTS] = {0, 0, 0};
 
 static void fbo_gc_free_slot(int s) {
+    /* citro3d's C3D_RenderTargetDelete opens with
+     *     if (inFrame) svcBreak(USERBREAK_PANIC);
+     * (renderqueue.c) — deleting a render target inside an open frame is an
+     * instant hard crash, not a soft error. Two NovaGL paths used to reach here
+     * mid-frame: the bucket-overflow branch below (which calls
+     * nova_midframe_drain first, and that REOPENS the frame), and
+     * nova_fbo_gc_collect_all from nova_emergency_reclaim (same reopen). Both
+     * would have panicked the console under memory pressure — precisely the
+     * situation the reclaim path exists to survive.
+     *
+     * Skipping is harmless: the targets stay queued and are freed at the next
+     * swap, which is the normal collection point anyway. Nothing is leaked, and
+     * emergency_reclaim loses nothing it cares about — render targets live in
+     * VRAM, while the reclaim is there to free LINEAR memory. */
+    if (g.in_frame) return;
     for (int i = 0; i < s_fbo_gc_count[s]; i++) {
         if (s_fbo_gc_targets[s][i]) {
             C3D_RenderTargetDelete(s_fbo_gc_targets[s][i]);
@@ -36,14 +51,26 @@ static void nova_queue_render_target_delete(C3D_RenderTarget *target) {
     if (!target) return;
     int s = g.frame_slot;
     if (s_fbo_gc_count[s] >= NOVA_FBO_GC_TARGETS) {
-        /* Slot full (512 orphans in K frames — extreme). Retire the in-flight
-         * work so this slot's targets are safe to delete now, then reuse it.
-         * Raw split+gspWaitForP3D parks forever under citro3d's render queue
-         * — use the sanctioned mid-frame drain instead. */
-        nova_midframe_drain();
-        fbo_gc_free_slot(s);
+        /* Slot full (512 orphans in K frames — extreme). We can only reclaim it
+         * OUTSIDE a frame: C3D_RenderTargetDelete panics inside one, and
+         * nova_midframe_drain would reopen the frame anyway, so draining here
+         * buys nothing. C3D_RenderTargetDelete does its own
+         * C3Di_WaitAndClearQueue, so no extra sync is needed either. */
+        if (!g.in_frame)
+            fbo_gc_free_slot(s);
     }
-    s_fbo_gc_targets[s][s_fbo_gc_count[s]++] = target;
+    if (s_fbo_gc_count[s] < NOVA_FBO_GC_TARGETS) {
+        s_fbo_gc_targets[s][s_fbo_gc_count[s]++] = target;
+    } else {
+        /* Still full and we're mid-frame: leak this target rather than panic.
+         * Same trade the ring GC makes — a leaked VRAM target is recoverable,
+         * an svcBreak is not. */
+        static int warned = 0;
+        if (!warned) {
+            printf("[Nova]: FBO orphan bucket full mid-frame; leaking a render target\n");
+            warned = 1;
+        }
+    }
 }
 
 /* Called from free_texture_storage (texture.c) whenever a texture's storage is
@@ -91,6 +118,47 @@ static inline int fb_morton_offset(int x, int y, int pot_w, int pot_h) {
     return tile_offset + (int) morton_interleave((uint32_t) (x & 7), (uint32_t) (fy & 7));
 }
 
+/* FBO depth-buffer format when a pass actually asked for depth (see
+ * FBOSlot::wants_depth). DEPTH16 by default (historical, lower VRAM); FBO
+ * stencil + D24 precision are opt-in via -DNOVAGL_FBO_DEPTH24_STENCIL8=1. */
+#ifdef NOVAGL_FBO_DEPTH24_STENCIL8
+#define NOVA_FBO_DEPTH_FMT GPU_RB_DEPTH24_STENCIL8
+#else
+#define NOVA_FBO_DEPTH_FMT GPU_RB_DEPTH16
+#endif
+
+/* (Re)wrap the FBO's color texture as a C3D render target honouring the
+ * FBO's current depth requirement. NULL when the color attachment is gone. */
+static C3D_RenderTarget *fbo_create_target(FBOSlot *fbo) {
+    GLuint ctex = fbo->color_tex_id;
+    if (ctex == 0 || ctex >= NOVA_MAX_TEXTURES || !g.textures[ctex].allocated)
+        return NULL;
+    if (fbo->wants_depth)
+        return C3D_RenderTargetCreateFromTex(&g.textures[ctex].tex, GPU_TEXFACE_2D, 0, NOVA_FBO_DEPTH_FMT);
+    return C3D_RenderTargetCreateFromTex(&g.textures[ctex].tex, GPU_TEXFACE_2D, 0, -1);
+}
+
+/* A depth/stencil attachment arrived (or was detached) — retarget in place.
+ * The FBO is bound while OSG wires attachments, and draws follow immediately
+ * after the last attach, so waiting for the next glBindFramebuffer re-wire
+ * would draw into a target with the wrong depth config. */
+static void fbo_depth_requirement_changed(GLuint fbo_id, FBOSlot *fbo) {
+    if (!fbo->target)
+        return; /* not wired yet — creation below picks up wants_depth */
+    nova_batch_flush();
+    C3D_RenderTarget *old = fbo->target;
+    fbo->target = fbo_create_target(fbo);
+    if (g.current_target == old && g.bound_fbo == fbo_id && fbo->target) {
+        C3D_FrameDrawOn(fbo->target);
+        g.current_target = fbo->target;
+    } else if (g.current_target == old) {
+        C3D_RenderTarget *scr = g.app_target ? g.app_target : g.render_target_top;
+        C3D_FrameDrawOn(scr);
+        g.current_target = scr;
+    }
+    nova_queue_render_target_delete(old);
+}
+
 void glGenFramebuffers(GLsizei n, GLuint *ids) {
     if (n < 0) { gl_set_error(GL_INVALID_VALUE); return; }
     if (!ids) return;
@@ -101,6 +169,7 @@ void glGenFramebuffers(GLsizei n, GLuint *ids) {
                 g.fbos[slot].in_use = 1;
                 g.fbos[slot].target = NULL;
                 g.fbos[slot].color_tex_id = 0;
+                g.fbos[slot].wants_depth = 0;
                 id = (GLuint) slot;
                 break;
             }
@@ -192,14 +261,7 @@ void glBindFramebuffer(GLenum target, GLuint framebuffer) {
         if (ctex > 0 && ctex < NOVA_MAX_TEXTURES && g.textures[ctex].in_use &&
             g.textures[ctex].allocated && !g.textures[ctex].is_cube &&
             nova_texture_make_vram_target(ctex)) {
-#ifdef NOVAGL_FBO_DEPTH24_STENCIL8
-            fbo->target = C3D_RenderTargetCreateFromTex(&g.textures[ctex].tex,
-                                                        GPU_TEXFACE_2D, 0,
-                                                        GPU_RB_DEPTH24_STENCIL8);
-#else
-            fbo->target = C3D_RenderTargetCreateFromTex(&g.textures[ctex].tex,
-                                                        GPU_TEXFACE_2D, 0, GPU_RB_DEPTH16);
-#endif
+            fbo->target = fbo_create_target(fbo);
             new_target = fbo->target;
         }
     }
@@ -221,18 +283,8 @@ void glBindFramebuffer(GLenum target, GLuint framebuffer) {
     g.current_target = new_target;
 
     // ФИКС: При смене цели - сбрасываем вьюпорт, так как правила вращения экрана меняются
-    if (g.bound_fbo == 0) {
-        C3D_SetViewport(g.vp_y, g.vp_x, g.vp_h, g.vp_w);
-    } else {
-        C3D_SetViewport(g.vp_x, g.vp_y, g.vp_w, g.vp_h);
-    }
-    /* Keep the glViewport dedupe shadow in sync with what we just applied. */
-    g.vp_applied_x = g.vp_x;
-    g.vp_applied_y = g.vp_y;
-    g.vp_applied_w = g.vp_w;
-    g.vp_applied_h = g.vp_h;
-    g.vp_applied_fbo0 = (g.bound_fbo == 0);
-    g.vp_applied_valid = 1;
+    /* (also refreshes the glViewport dedupe shadow) */
+    nova_reapply_viewport();
 
     /* The polygon-offset LSB depends on the bound target's depth format
      * (screen = D24S8, default FBOs = D16) — re-emit the depth map so the
@@ -259,12 +311,30 @@ void glBindFramebuffer(GLenum target, GLuint framebuffer) {
         g.scissor_y = 0;
         g.scissor_w = lw;
         g.scissor_h = lh;
+    } else {
+        /* Mirror image of the FBO-entry reset above: the entry reset
+         * OVERWROTE the GL scissor with the FBO's rect, so binding back to
+         * the screen must restore a full-screen rect or an RTT-sized
+         * scissor (e.g. the 64px local map) leaks into world rendering. */
+        g.scissor_x = 0;
+        g.scissor_y = 0;
+        g.scissor_w = g.app_logical_h; /* logical screen W = 400 */
+        g.scissor_h = g.app_logical_w; /* logical screen H = 240 */
     }
 #endif
 
     // Форсируем обновление матриц, чтобы снялась/оделась матрица 'tilt'
     g.matrices_dirty = 1;
     g.state_dirty_bits |= NOVA_DIRTY_SCISSOR;
+    /* Early-Z is per-TARGET state on NovaGL (main target only — see the
+     * want_early_z gate in apply_gpu_state): re-evaluate it on every draw-
+     * target switch, and returning to the screen after an RTT pass resets
+     * the on-chip early-depth buffer, which the FBO pass may have poisoned
+     * with its own depths (real-hardware "holes in geometry"; the DMP driver
+     * likewise re-validates early-depth with the framebuffer config). */
+    g.state_dirty_bits |= NOVA_DIRTY_EARLY_DEPTH;
+    if (g.bound_fbo == 0)
+        nova_clear_early_depth();
 #ifdef NOVAGL_FBO_FLIP_CULL
     /* The winding sense depends on the bound target under this diagnostic. */
     g.state_dirty_bits |= NOVA_DIRTY_CULLING;
@@ -280,6 +350,11 @@ GLuint novaGetScreenTextureId(void) { return g.app_screen_tex_id; }
  * gives spec-correct unique allocation without bloating the GL context. */
 #define NOVA_MAX_RBOS 256
 static uint8_t s_rbo_in_use[NOVA_MAX_RBOS];
+/* Renderbuffers carry no storage on NovaGL, but the size/format a caller
+ * requested is still queryable state (glGetRenderbufferParameteriv). */
+static GLsizei s_rbo_w[NOVA_MAX_RBOS];
+static GLsizei s_rbo_h[NOVA_MAX_RBOS];
+static GLenum  s_rbo_fmt[NOVA_MAX_RBOS];
 static GLuint  s_bound_rbo = 0;
 
 void glGenRenderbuffers(GLsizei n, GLuint *ids) {
@@ -314,18 +389,201 @@ void glBindRenderbuffer(GLenum target, GLuint renderbuffer) {
     s_bound_rbo = renderbuffer;
 }
 
+/* Renderbuffer / framebuffer-attachment query tokens. Values fixed by the spec;
+ * defined here so we don't widen the public header. */
+#ifndef GL_RENDERBUFFER_WIDTH
+#define GL_RENDERBUFFER_WIDTH            0x8D42
+#define GL_RENDERBUFFER_HEIGHT           0x8D43
+#define GL_RENDERBUFFER_INTERNAL_FORMAT  0x8D44
+#define GL_RENDERBUFFER_RED_SIZE         0x8D50
+#define GL_RENDERBUFFER_GREEN_SIZE       0x8D51
+#define GL_RENDERBUFFER_BLUE_SIZE        0x8D52
+#define GL_RENDERBUFFER_ALPHA_SIZE       0x8D53
+#define GL_RENDERBUFFER_DEPTH_SIZE       0x8D54
+#define GL_RENDERBUFFER_STENCIL_SIZE     0x8D55
+#endif
+#ifndef GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE
+#define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE            0x8CD0
+#define GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME            0x8CD1
+#define GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL          0x8CD2
+#define GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE  0x8CD3
+#endif
+#ifndef GL_NONE
+#define GL_NONE 0
+#endif
+#ifndef GL_STENCIL_ATTACHMENT
+#define GL_STENCIL_ATTACHMENT 0x8D20
+#endif
+#ifndef GL_DEPTH_STENCIL_ATTACHMENT
+#define GL_DEPTH_STENCIL_ATTACHMENT 0x821A
+#endif
+
+/* Renderbuffer internal formats the PICA can actually back (DMP fbmanager.c).
+ * Values fixed by the spec; defined here so we don't widen the public header. */
+#ifndef GL_RGB565
+#define GL_RGB565                 0x8D62
+#endif
+#ifndef GL_RGBA4
+#define GL_RGBA4                  0x8056
+#endif
+#ifndef GL_DEPTH_COMPONENT16
+#define GL_DEPTH_COMPONENT16      0x81A5
+#endif
+#ifndef GL_DEPTH_COMPONENT24_OES
+#define GL_DEPTH_COMPONENT24_OES  0x81A6
+#endif
+#ifndef GL_DEPTH24_STENCIL8_EXT
+#define GL_DEPTH24_STENCIL8_EXT   0x88F0
+#endif
+#ifndef GL_STENCIL_INDEX8
+#define GL_STENCIL_INDEX8         0x8D48
+#endif
+
 void glRenderbufferStorage(GLenum target, GLenum internalformat, GLsizei width, GLsizei height) {
-    (void) target;
-    (void) internalformat;
-    (void) width;
-    (void) height;
+    /* NovaGL renderbuffers carry no storage of their own — the depth/stencil
+     * buffer is created together with the C3D render target, and colour always
+     * comes from a texture attachment. So this stays a no-op allocation-wise,
+     * but the ARGUMENTS still have to be validated: an app that checks
+     * glGetError here (or sizes an FBO past the 1024 hardware limit) otherwise
+     * gets a clean bill of health for a request the PICA cannot honour.
+     * Accepted set mirrors the DMP CTR driver (fbmanager.c). */
+    if (target != GL_RENDERBUFFER) {
+        gl_set_error(GL_INVALID_ENUM);
+        return;
+    }
+    if (width < 0 || height < 0 || width > 1024 || height > 1024) {
+        gl_set_error(GL_INVALID_VALUE);
+        return;
+    }
+    switch (internalformat) {
+        case GL_RGBA8_OES: case GL_RGB565: case GL_RGBA4: case GL_RGB5_A1:
+        case GL_DEPTH_COMPONENT16: case GL_DEPTH_COMPONENT24_OES:
+        case GL_DEPTH24_STENCIL8_EXT: case GL_STENCIL_INDEX8:
+            break;
+        default:
+            gl_set_error(GL_INVALID_ENUM);
+            return;
+    }
+    /* Record the request so glGetRenderbufferParameteriv can answer it. */
+    if (s_bound_rbo > 0 && s_bound_rbo < NOVA_MAX_RBOS) {
+        s_rbo_w[s_bound_rbo] = width;
+        s_rbo_h[s_bound_rbo] = height;
+        s_rbo_fmt[s_bound_rbo] = internalformat;
+    }
 }
 
+/* GLES 1.1/2.0: true only for a name from glGenRenderbuffers not since deleted. */
+GLboolean glIsRenderbuffer(GLuint renderbuffer) {
+    return (renderbuffer > 0 && renderbuffer < NOVA_MAX_RBOS && s_rbo_in_use[renderbuffer])
+               ? GL_TRUE : GL_FALSE;
+}
+
+void glGetRenderbufferParameteriv(GLenum target, GLenum pname, GLint *params) {
+    if (!params) return;
+    if (target != GL_RENDERBUFFER) { gl_set_error(GL_INVALID_ENUM); return; }
+    if (s_bound_rbo == 0 || s_bound_rbo >= NOVA_MAX_RBOS || !s_rbo_in_use[s_bound_rbo]) {
+        gl_set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    GLenum fmt = s_rbo_fmt[s_bound_rbo];
+    switch (pname) {
+        case GL_RENDERBUFFER_WIDTH:  params[0] = s_rbo_w[s_bound_rbo]; return;
+        case GL_RENDERBUFFER_HEIGHT: params[0] = s_rbo_h[s_bound_rbo]; return;
+        case GL_RENDERBUFFER_INTERNAL_FORMAT: params[0] = (GLint) fmt; return;
+        /* Channel widths implied by the requested internal format. */
+        case GL_RENDERBUFFER_RED_SIZE:
+        case GL_RENDERBUFFER_GREEN_SIZE:
+        case GL_RENDERBUFFER_BLUE_SIZE:
+            params[0] = (fmt == GL_RGBA8_OES) ? 8 : (fmt == GL_RGB565)
+                        ? (pname == GL_RENDERBUFFER_GREEN_SIZE ? 6 : 5)
+                        : (fmt == GL_RGB5_A1) ? 5 : (fmt == GL_RGBA4) ? 4 : 0;
+            return;
+        case GL_RENDERBUFFER_ALPHA_SIZE:
+            params[0] = (fmt == GL_RGBA8_OES) ? 8 : (fmt == GL_RGBA4) ? 4
+                        : (fmt == GL_RGB5_A1) ? 1 : 0;
+            return;
+        case GL_RENDERBUFFER_DEPTH_SIZE:
+            params[0] = (fmt == GL_DEPTH_COMPONENT16) ? 16
+                        : (fmt == GL_DEPTH_COMPONENT24_OES || fmt == GL_DEPTH24_STENCIL8_EXT) ? 24 : 0;
+            return;
+        case GL_RENDERBUFFER_STENCIL_SIZE:
+            params[0] = (fmt == GL_DEPTH24_STENCIL8_EXT || fmt == GL_STENCIL_INDEX8) ? 8 : 0;
+            return;
+        default:
+            gl_set_error(GL_INVALID_ENUM);
+            return;
+    }
+}
+
+/* glGetFramebufferAttachmentParameteriv — reports what is attached where.
+ * NovaGL only wires a colour texture; depth/stencil are implicit in the C3D
+ * render target and are reported as a renderbuffer attachment when the FBO
+ * asked for depth (fbo->wants_depth). */
+void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment,
+                                           GLenum pname, GLint *params) {
+    if (!params) return;
+    if (target != GL_FRAMEBUFFER && target != GL_DRAW_FRAMEBUFFER && target != GL_READ_FRAMEBUFFER) {
+        gl_set_error(GL_INVALID_ENUM);
+        return;
+    }
+    GLuint fb = (target == GL_READ_FRAMEBUFFER) ? g.bound_read_fbo : g.bound_fbo;
+    /* Queries against the default framebuffer are GL_INVALID_OPERATION in ES2. */
+    if (fb == 0 || fb >= NOVA_MAX_FBOS || !g.fbos[fb].in_use) {
+        gl_set_error(GL_INVALID_OPERATION);
+        return;
+    }
+    FBOSlot *fbo = &g.fbos[fb];
+    int is_color = (attachment == GL_COLOR_ATTACHMENT0);
+    int is_depth = (attachment == GL_DEPTH_ATTACHMENT || attachment == GL_STENCIL_ATTACHMENT ||
+                    attachment == GL_DEPTH_STENCIL_ATTACHMENT);
+    if (!is_color && !is_depth) { gl_set_error(GL_INVALID_ENUM); return; }
+
+    GLuint ctex = fbo->color_tex_id;
+    switch (pname) {
+        case GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE:
+            if (is_color) params[0] = ctex ? GL_TEXTURE : GL_NONE;
+            else          params[0] = fbo->wants_depth ? GL_RENDERBUFFER : GL_NONE;
+            return;
+        case GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME:
+            params[0] = is_color ? (GLint) ctex : 0;
+            return;
+        case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_LEVEL:
+            params[0] = 0;   /* NovaGL only ever attaches level 0 */
+            return;
+        case GL_FRAMEBUFFER_ATTACHMENT_TEXTURE_CUBE_MAP_FACE:
+            params[0] = 0;   /* cube faces are not attachable here */
+            return;
+        default:
+            gl_set_error(GL_INVALID_ENUM);
+            return;
+    }
+}
+
+#ifndef GL_DEPTH_STENCIL_ATTACHMENT
+#define GL_DEPTH_STENCIL_ATTACHMENT 0x821A
+#endif
+#ifndef GL_STENCIL_ATTACHMENT
+#define GL_STENCIL_ATTACHMENT 0x8D20
+#endif
 void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum renderbuffertarget, GLuint renderbuffer) {
     (void) target;
-    (void) attachment;
     (void) renderbuffertarget;
-    (void) renderbuffer;
+    /* Renderbuffers carry no storage on NovaGL (the depth/stencil buffer is
+     * created WITH the C3D render target) — but this attach call is the ONLY
+     * signal that a pass actually wants a depth test. Record it so the
+     * target gets a depth buffer exactly when one was asked for (OSG's RTT
+     * cameras attach a depth renderbuffer; color-only passes don't). */
+    if (attachment != GL_DEPTH_ATTACHMENT && attachment != GL_STENCIL_ATTACHMENT
+        && attachment != GL_DEPTH_STENCIL_ATTACHMENT)
+        return;
+    if (g.bound_fbo == 0 || g.bound_fbo >= NOVA_MAX_FBOS || !g.fbos[g.bound_fbo].in_use)
+        return;
+    FBOSlot *fbo = &g.fbos[g.bound_fbo];
+    uint8_t want = (renderbuffer != 0);
+    if (fbo->wants_depth == want)
+        return;
+    fbo->wants_depth = want;
+    fbo_depth_requirement_changed(g.bound_fbo, fbo);
 }
 
 void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLvoid *pixels) {
@@ -356,11 +614,29 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
     int dst_stride = (row_bytes + pack - 1) & ~(pack - 1);
     size_t total = (size_t) dst_stride * (size_t) height;
 
-    if (!g.current_target) {
+    /* Source is the GL_READ_FRAMEBUFFER binding, NOT the draw target.
+     * glBindFramebuffer honours the read/draw split and glBlitFramebuffer uses
+     * it, but this function read g.current_target — so once an app pointed the
+     * two at different framebuffers (the whole reason ES3/desktop have the
+     * split) glReadPixels quietly returned the wrong surface's pixels. When
+     * both bindings agree, which is the common case, nothing changes. */
+    C3D_RenderTarget *read_target = g.current_target;
+    int read_is_screen = (g.bound_fbo == 0);
+    if (g.bound_read_fbo != g.bound_fbo) {
+        if (g.bound_read_fbo == 0) {
+            read_target = g.app_target ? g.app_target : g.render_target_top;
+            read_is_screen = 1;
+        } else if (g.bound_read_fbo < NOVA_MAX_FBOS && g.fbos[g.bound_read_fbo].in_use) {
+            read_target = g.fbos[g.bound_read_fbo].target;
+            read_is_screen = 0;
+        }
+    }
+
+    if (!read_target) {
         memset(pixels, 0, total);
         return;
     }
-    C3D_FrameBuf *fb = &g.current_target->frameBuf;
+    C3D_FrameBuf *fb = &read_target->frameBuf;
     uint32_t *fb_data = (uint32_t *) fb->colorBuf;
     if (!fb_data) {
         memset(pixels, 0, total);
@@ -388,7 +664,7 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
      * Until the HW path gets a post-rotate pass its output is transposed
      * relative to the soft path, so it stays off by default. */
 #ifdef NOVAGL_ENABLE_GLREADPIXELS_HW
-    if (g.bound_fbo == 0 && x == 0 && y == 0 &&
+    if (read_is_screen && x == 0 && y == 0 &&
         width == fb_h && height == fb_w && format == GL_RGBA &&
         dst_stride == width * 4) {
         u32 transfer_flags = GX_TRANSFER_FLIP_VERT(0) | GX_TRANSFER_OUT_TILED(0) |
@@ -418,7 +694,7 @@ void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format
             int phys_x, phys_y;
 
             // ФИКС ЧТЕНИЯ: Пиксели FBO не перевернуты
-            if (g.bound_fbo == 0) {
+            if (read_is_screen) {
                 phys_x = logical_y;
                 phys_y = logical_x;
             } else {
@@ -483,10 +759,26 @@ void glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, 
         return;
     }
     /* NovaGL only wires a colour texture; depth/stencil come from the render
-     * target itself, so DEPTH/STENCIL attachments are accepted as a no-op. Any
-     * other attachment enum is invalid. */
+     * target itself. A DEPTH/STENCIL texture attachment can't be sampled
+     * back (no such path on the PICA target model), but it IS the signal
+     * that this pass wants a depth buffer — same contract as
+     * glFramebufferRenderbuffer above. */
+    /* Spec (and the DMP driver, fbmanager.c): a non-zero level with a non-zero
+     * texture is GL_INVALID_VALUE — only level 0 is attachable. */
+    if (level != 0 && texture != 0) {
+        gl_set_error(GL_INVALID_VALUE);
+        return;
+    }
     if (attachment == GL_DEPTH_ATTACHMENT || attachment == GL_STENCIL_ATTACHMENT ||
         attachment == GL_DEPTH_STENCIL_ATTACHMENT) {
+        if (g.bound_fbo > 0 && g.bound_fbo < NOVA_MAX_FBOS && g.fbos[g.bound_fbo].in_use) {
+            FBOSlot *fbo = &g.fbos[g.bound_fbo];
+            uint8_t want = (texture != 0);
+            if (fbo->wants_depth != want) {
+                fbo->wants_depth = want;
+                fbo_depth_requirement_changed(g.bound_fbo, fbo);
+            }
+        }
         return;
     }
     if (attachment != GL_COLOR_ATTACHMENT0) {
@@ -554,16 +846,10 @@ void glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, 
         nova_queue_render_target_delete(fbo->target);
         fbo->target = NULL;
     }
-    /* DEPTH16 by default (historical, lower VRAM). FBO stencil + D24 precision
-     * are opt-in via -DNOVAGL_FBO_DEPTH24_STENCIL8=1 — D24S8 doubles the FBO
-     * depth-buffer VRAM, which can fail RenderTarget creation on VRAM-tight
-     * scenes (PD's many per-frame effect FBOs). */
-#ifdef NOVAGL_FBO_DEPTH24_STENCIL8
-    fbo->target = C3D_RenderTargetCreateFromTex(&slot->tex, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH24_STENCIL8);
-#else
-    fbo->target = C3D_RenderTargetCreateFromTex(&slot->tex, GPU_TEXFACE_2D, 0, GPU_RB_DEPTH16);
-#endif
+    /* Depth buffer only when the pass asked for one (wants_depth) — see
+     * fbo_create_target / NOVA_FBO_DEPTH_FMT above. */
     fbo->color_tex_id = texture;
+    fbo->target = fbo_create_target(fbo);
 
     if (!fbo->target) {
         gl_set_error(GL_OUT_OF_MEMORY);
@@ -573,6 +859,13 @@ void glFramebufferTexture2D(GLenum target, GLenum attachment, GLenum textarget, 
     if (g.bound_fbo != 0 && g.fbos[g.bound_fbo].target == fbo->target) {
         C3D_FrameDrawOn(fbo->target);
         g.current_target = fbo->target;
+        /* C3D_FrameDrawOn resets the viewport to the whole target (citro3d
+         * renderqueue.c:185). glBindFramebuffer already compensates; this
+         * attach path did not, so the common
+         *   glViewport(...); glBindFramebuffer(fbo); glFramebufferTexture2D(...)
+         * order silently replaced the app's viewport with the full POT surface
+         * for every draw that followed. */
+        nova_reapply_viewport();
     }
 }
 
@@ -702,19 +995,12 @@ int novaCreateRenderTextureFBO(int width, int height, int has_depth,
     fbo->in_use = 1;
 
     /* C3D_DEPTHTYPE is a transparent union — passing GPU_RB_DEPTH24_STENCIL8 picks
-     * the enum branch, passing -1 (int) picks the "no depth" sentinel. */
-    if (has_depth) {
-        /* DEPTH16 default (lower VRAM); D24S8 opt-in (see glFramebufferTexture2D). */
-#ifdef NOVAGL_FBO_DEPTH24_STENCIL8
-        fbo->target = C3D_RenderTargetCreateFromTex(&slot->tex, GPU_TEXFACE_2D, 0,
-                                                    GPU_RB_DEPTH24_STENCIL8);
-#else
-        fbo->target = C3D_RenderTargetCreateFromTex(&slot->tex, GPU_TEXFACE_2D, 0,
-                                                    GPU_RB_DEPTH16);
-#endif
-    } else {
-        fbo->target = C3D_RenderTargetCreateFromTex(&slot->tex, GPU_TEXFACE_2D, 0, -1);
-    }
+     * the enum branch, passing -1 (int) picks the "no depth" sentinel.
+     * wants_depth is recorded so a later re-wire (lazy path in
+     * glBindFramebuffer / fbo_depth_requirement_changed) preserves it. */
+    fbo->wants_depth = has_depth ? 1 : 0;
+    fbo->color_tex_id = tex_id;
+    fbo->target = fbo_create_target(fbo);
     if (!fbo->target) {
         fbo->in_use = 0;
         C3D_TexDelete(&slot->tex);
@@ -794,10 +1080,14 @@ static C3D_Tex *s_blit_src_override;
  * writes at (0, pot_h - h) to land in the same rows a CPU upload fills).
  * Returns 1 on success, 0 if the vertex/index ring had no room this frame.
  * ------------------------------------------------------------------------- */
+/* gas_composite != 0: instead of a raw copy, the quad COMPOSITES over the
+ * destination — alpha blending on, fog/gas unit switched to GAS shading so
+ * the sampled density is converted through the gas colour LUT. Used by
+ * novaGasComposite below; plain blits pass 0. */
 static int nova_gpu_blit_quad(C3D_Tex *src_tex, const float uv[4][2],
                               C3D_RenderTarget *dst_tgt,
                               int vp_x, int vp_y, int vp_w, int vp_h,
-                              int tilt_for_screen)
+                              int tilt_for_screen, int gas_composite)
 {
     C3D_FrameDrawOn(dst_tgt);
     g.current_target = dst_tgt;
@@ -828,6 +1118,17 @@ static int nova_gpu_blit_quad(C3D_Tex *src_tex, const float uv[4][2],
     /* --- Disable depth / blend / cull / scissor ------------------------- */
     C3D_DepthTest(false, GPU_ALWAYS, GPU_WRITE_COLOR);
     C3D_AlphaTest(false, GPU_ALWAYS, 0);
+    if (gas_composite) {
+        /* Composite the shaded gas over the scene: density-proportional
+         * alpha, fog unit in GAS mode (LUT-coloured smoke). Restored by the
+         * caller via fog_dirty + state-cache invalidation. */
+        C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
+                       GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA,
+                       GPU_SRC_ALPHA, GPU_ONE_MINUS_SRC_ALPHA);
+        C3D_FogGasMode(GPU_GAS,
+                       g.gas_density_src ? GPU_DEPTH_DENSITY : GPU_PLAIN_DENSITY,
+                       false);
+    } else
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD,
                    GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
     C3D_CullFace(GPU_CULL_NONE);
@@ -1033,15 +1334,90 @@ int nova_copy_read_fb_to_texture(GLuint tex_id, GLint xoffset, GLint yoffset,
      * handles that) or regular texture sampling of an NPOT destination would
      * read POT padding instead of the copied pixels. */
     int ok = nova_gpu_blit_quad(src_tex, uv, dst_tgt,
-                                0, dst->pot_h - h, w, h, /*tilt_for_screen=*/0);
+                                0, dst->pot_h - h, w, h, /*tilt_for_screen=*/0,
+                                /*gas_composite=*/0);
 
     if (saved_target) {
         C3D_FrameDrawOn(saved_target);
         g.current_target = saved_target;
+        nova_reapply_viewport(); /* FrameDrawOn resets the viewport to the target */
     }
     /* Temp target rides the orphan GC (Butterscotch's gc_add_target): the GPU
      * may still be executing the copy, so no synchronous delete. */
     if (dst_tgt_is_temp) nova_queue_render_target_delete(dst_tgt);
+    nova_invalidate_state_cache();
+    return ok;
+}
+
+/* ---------------------------------------------------------------------------
+ * novaGasComposite — the whole GAS shading pass in one call (see src/gas.c).
+ *
+ * Samples `density_tex` (the RGBA8 FBO texture the accumulation pass rendered
+ * into) across the CURRENT render target as a fullscreen quad with the fog
+ * unit in GAS mode + alpha blending — i.e. the smoke, LUT-coloured, laid over
+ * the scene. Replaces the manual bind-texture/TexEnv/novaGasShading/quad
+ * dance; together with novaGasBeginAccumulation/novaGasEndAccumulation the
+ * whole effect is three calls.
+ *
+ * HW-ONLY like all gas (Citra renders nothing for fog mode 7), and the quad's
+ * V orientation follows the FBO-source blit convention — if smoke lands
+ * upside-down on hardware, that's the one sign to flip (see the calibration
+ * note in novaBlitTargetToFBO).
+ * ------------------------------------------------------------------------- */
+int novaGasComposite(GLuint density_tex, int depth_density) {
+    if (density_tex == 0 || density_tex >= NOVA_MAX_TEXTURES) return 0;
+    TexSlot *slot = &g.textures[density_tex];
+    if (!slot->allocated || !slot->tex.data) return 0;
+
+    nova_batch_flush();
+    /* Resolve the accumulation pass before sampling it (RAW hazard). */
+    if (slot->written_pending_split) {
+        C3D_FrameSplit(0);
+        slot->written_pending_split = 0;
+    }
+
+    g.gas_density_src = depth_density ? 1 : 0;
+
+    /* Destination = whatever the GL state currently draws into. */
+    C3D_RenderTarget *dst_tgt;
+    int dst_w, dst_h, tilt;
+    if (g.bound_fbo == 0) {
+        dst_tgt = g.app_target ? g.app_target : g.render_target_top;
+        if (!dst_tgt) return 0;
+        dst_w = g.app_target ? g.app_logical_w : (int) dst_tgt->frameBuf.width;
+        dst_h = g.app_target ? g.app_logical_h : (int) dst_tgt->frameBuf.height;
+        tilt = 1; /* landscape density buffer onto the sideways screen */
+    } else {
+        if (g.bound_fbo >= NOVA_MAX_FBOS || !g.fbos[g.bound_fbo].target) return 0;
+        dst_tgt = g.fbos[g.bound_fbo].target;
+        dst_w = (int) dst_tgt->frameBuf.width;
+        dst_h = (int) dst_tgt->frameBuf.height;
+        tilt = 0;
+    }
+
+    /* Sample the density texture's logical window (FBO-source convention:
+     * v runs [0,sv], high at NDC bottom — same as novaBlitTargetToFBO). */
+    float su = (slot->pot_w > 0) ? (float) slot->width  / (float) slot->pot_w : 1.0f;
+    float sv = (slot->pot_h > 0) ? (float) slot->height / (float) slot->pot_h : 1.0f;
+    float uv[4][2] = {
+        { 0.0f, sv   },
+        { su,   sv   },
+        { su,   0.0f },
+        { 0.0f, 0.0f },
+    };
+
+    C3D_RenderTarget *saved_target = g.current_target;
+    int ok = nova_gpu_blit_quad(&slot->tex, uv, dst_tgt, 0, 0, dst_w, dst_h,
+                                tilt, /*gas_composite=*/1);
+
+    if (saved_target) {
+        C3D_FrameDrawOn(saved_target);
+        g.current_target = saved_target;
+        nova_reapply_viewport(); /* FrameDrawOn resets the viewport to the target */
+    }
+    /* The quad switched the fog unit to GAS and clobbered the blit-standard
+     * state set — restore GL fog on the next draw and re-push everything. */
+    g.fog_dirty = 1;
     nova_invalidate_state_cache();
     return ok;
 }
@@ -1206,12 +1582,14 @@ int novaBlitTargetToFBO(GLuint src_fbo_id, GLuint dst_fbo_id)
     }
 
     int ok = nova_gpu_blit_quad(bind_tex, uv, dst_tgt,
-                                0, 0, dst_logical_w, dst_logical_h, dst_is_screen);
+                                0, 0, dst_logical_w, dst_logical_h, dst_is_screen,
+                                /*gas_composite=*/0);
 
     /* Mark destination texture as written so future samples know to flush */
     GLuint dst_tex_id = (dst_fbo_id == 0) ? g.app_screen_tex_id : g.fbos[dst_fbo_id].color_tex_id;
     if (dst_tex_id > 0 && dst_tex_id < NOVA_MAX_TEXTURES) {
         g.textures[dst_tex_id].written_pending_split = 1;
+        g.textures[dst_tex_id].disk_src = NOVA_TEX_DISK_NONE; /* GPU write diverges from disk copy */
     }
 
     /* --- Restore --------------------------------------------------------- *
@@ -1224,6 +1602,12 @@ int novaBlitTargetToFBO(GLuint src_fbo_id, GLuint dst_fbo_id)
         g.current_target = saved_target;
     }
     g.bound_fbo = saved_bound_fbo;
+    /* AFTER bound_fbo is restored: nova_reapply_viewport picks the screen-vs-FBO
+     * orientation from it, so re-emitting any earlier would apply the rotated
+     * screen transform to an FBO viewport (or vice versa). Note the comment
+     * above is wrong about one thing — apply_gpu_state does NOT re-push the
+     * viewport, there is no dirty bit for it, so it must be re-emitted here. */
+    nova_reapply_viewport();
     nova_invalidate_state_cache();
 
     return ok;

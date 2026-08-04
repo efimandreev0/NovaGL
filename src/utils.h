@@ -76,6 +76,47 @@ void nova_midframe_drain(void);
 
 float clampf(float x, float lo, float hi);
 
+/* Is the CURRENT draw framebuffer complete enough to render into?
+ *
+ * glBindFramebuffer accepts an FBO that has no colour attachment yet (the app
+ * is expected to call glFramebufferTexture2D next). In that state NovaGL
+ * records g.bound_fbo but deliberately leaves g.current_target pointing at the
+ * PREVIOUS target — so any draw or clear issued before the attachment lands
+ * silently rendered into whatever was bound before, usually the screen. That is
+ * the classic "render-to-texture geometry splattered over the main view" bug,
+ * and it also fires whenever an attachment's VRAM allocation failed.
+ *
+ * The DMP CTR driver checks framebuffer completeness at the top of every draw
+ * and rejects it with GL_INVALID_FRAMEBUFFER_OPERATION (arrayprocessor.c
+ * glDrawArrays/glDrawElements, fbwiper.c glClear). NovaGL declared that error
+ * code but never raised it anywhere. Same rule, same error. */
+static inline int nova_draw_target_complete(void) {
+    if (g.bound_fbo == 0) return 1;             /* default framebuffer / screen */
+    if (g.bound_fbo >= NOVA_MAX_FBOS) return 0;
+    return g.fbos[g.bound_fbo].in_use && g.fbos[g.bound_fbo].target != NULL;
+}
+
+/* Logical width of the CURRENT screen target: 400 (top / app / right-eye) or
+ * 320 (bottom). The screen render path is drawn sideways (tilt matrix), so
+ * every screen-space rect (viewport, scissor) mirrors its x-extent around
+ * this width when translated to the native 240-wide framebuffer. */
+static inline int nova_screen_logical_w(void) {
+    return (g.render_target_bot && g.current_target == g.render_target_bot)
+               ? NOVA_SCREEN_BOTTOM_H /* 320 */
+               : NOVA_SCREEN_W;       /* 400 */
+}
+
+/* Re-emit the CURRENT GL viewport (g.vp_*) for the CURRENT draw target,
+ * applying the screen-path rotation, and refresh the glViewport dedupe
+ * shadow. Call after anything that programmed the viewport register behind
+ * GL's back (clear quad, render-target switch, FBO bind). utils.c. */
+void nova_reapply_viewport(void);
+
+/* Program the PICA scissor register from the current GL scissor box. */
+void nova_apply_scissor_box(void);
+/* 1 when the scissor rect covers the whole draw surface (or is off). */
+int nova_scissor_covers_target(void);
+
 void dl_record_translate(float x, float y, float z);
 
 void dl_record_color3f(float r, float g_, float b);
@@ -124,18 +165,19 @@ void vbo_decode_packed_ptc_span(const VBOSlot *slot, int first_vertex, int verte
 
 void vbo_convert_slot_to_raw(VBOSlot *slot);
 
-static inline C3D_Mtx *cur_mtx(void) {
- switch (g.matrix_mode) {
- case GL_PROJECTION: return &g.proj_stack[g.proj_sp];
- case GL_TEXTURE: return &g.tex_stack[g.tex_sp];
- default: return &g.mv_stack[g.mv_sp];
- }
+/* GL_TEXTURE mode routes to the ACTIVE unit's stack (GLES1 semantics).
+ * Units above 2 clamp to the last aux slot — better than aliasing unit 0. */
+static inline int tex_unit_aux_index(void) {
+ int unit = g.active_texture_unit;
+ return unit <= 1 ? 0 : 1;
 }
 
 static inline int *cur_sp(void) {
  switch (g.matrix_mode) {
  case GL_PROJECTION: return &g.proj_sp;
- case GL_TEXTURE: return &g.tex_sp;
+ case GL_TEXTURE:
+  return g.active_texture_unit == 0 ? &g.tex_sp
+                                    : &g.tex_sp_aux[tex_unit_aux_index()];
  default: return &g.mv_sp;
  }
 }
@@ -143,9 +185,15 @@ static inline int *cur_sp(void) {
 static inline C3D_Mtx *cur_stack(void) {
  switch (g.matrix_mode) {
  case GL_PROJECTION: return g.proj_stack;
- case GL_TEXTURE: return g.tex_stack;
+ case GL_TEXTURE:
+  return g.active_texture_unit == 0 ? g.tex_stack
+                                    : g.tex_stack_aux[tex_unit_aux_index()];
  default: return g.mv_stack;
  }
+}
+
+static inline C3D_Mtx *cur_mtx(void) {
+ return &cur_stack()[*cur_sp()];
 }
 
 void *get_tex_staging(int size);
@@ -154,6 +202,11 @@ void *get_tex_staging(int size);
  * shrinks it back toward the floor after a long idle stretch (change 5).
  * Called from novaSwapBuffers. */
 void nova_tex_staging_tick(void);
+
+/* Self-heal for .nsw cache loads that failed under memory pressure: retries
+ * a couple of queued slots per tick (texture.c). Called from novaSwapBuffers
+ * after the GC collects, when the transition's deferred frees are back. */
+void nova_texcache_retry_tick(void);
 
 /* Deferred texture deletion (orphaning GC in texture.c). Push retires a
  * C3D_Tex whose storage may still be referenced by THIS frame's queued
@@ -265,6 +318,9 @@ void nova_setup_attr_info(int pos_elements);
 /* Lit-draw attribute/buffer layout: adds a normal loader (attr3, 3 floats)
  * after pos/texcoord/color. */
 void nova_setup_attr_info_lit(void);
+
+/* Cube-map layout: pos(3f) + texcoord(3f) + colour(4ub), stride 28. */
+void nova_setup_attr_info_cube(void);
 
 void nova_invalidate_buf_cache(void);
 

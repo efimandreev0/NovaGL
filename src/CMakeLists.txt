@@ -7,6 +7,7 @@ set(SHADER_BASIC_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../shaders/NovaGL_shader_basic
 set(SHADER_TEXMTX_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../shaders/NovaGL_shader_texmtx.pica")
 set(SHADER_CLIPSPACE_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../shaders/NovaGL_shader_clipspace.pica")
 set(SHADER_LIGHTING_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../shaders/NovaGL_shader_lighting.pica")
+set(SHADER_CUBE_SRC "${CMAKE_CURRENT_SOURCE_DIR}/../shaders/NovaGL_shader_cube.pica")
 set(GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${GENERATED_DIR}")
 
@@ -21,9 +22,10 @@ ctr_add_shader_library(NovaGL_shader_basic "${SHADER_BASIC_SRC}")
 ctr_add_shader_library(NovaGL_shader_texmtx "${SHADER_TEXMTX_SRC}")
 ctr_add_shader_library(NovaGL_shader_clipspace "${SHADER_CLIPSPACE_SRC}")
 ctr_add_shader_library(NovaGL_shader_lighting "${SHADER_LIGHTING_SRC}")
+ctr_add_shader_library(NovaGL_shader_cube "${SHADER_CUBE_SRC}")
 dkp_add_embedded_binary_library(shaders
     NovaGL_shader NovaGL_shader_basic NovaGL_shader_texmtx NovaGL_shader_clipspace
-    NovaGL_shader_lighting)
+    NovaGL_shader_lighting NovaGL_shader_cube)
 
 # Library sources
 add_library(NovaGL STATIC
@@ -41,6 +43,8 @@ add_library(NovaGL STATIC
         framebuffer.c
         display_list.c
         utils.c
+        mem.c
+        pvrtc.c
         NovaGL.c
         immediate.c
         compat.c

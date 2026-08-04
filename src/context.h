@@ -11,6 +11,7 @@
 #define NOVA_SHADER_TEXMTX     2
 #define NOVA_SHADER_CLIPSPACE  3
 #define NOVA_SHADER_LIGHTING   4
+#define NOVA_SHADER_CUBE       5
 
 // internal header, nobody outside src/ include this so we can pull 3ds.h here
 #include <3ds.h>
@@ -109,6 +110,14 @@ typedef struct {
 
     int is_solid_optimized; // texture with 1 color -> we make 1x1 to save vram
 
+    /* internalformat was GL_ALPHA. GLES1.1 base-format rule: such textures
+     * contribute NO RGB — in every fixed texenv mode the fragment colour
+     * passes through (Cv = Cp). PICA samples A8 RGB as 0, so apply_gpu_state
+     * rewrites the RGB half of the unit's TEV stage to REPLACE(previous)
+     * whenever this is set (GL_COMBINE keeps the compiled config: there the
+     * spec defines the texture's RGB as exactly 0, which A8 provides). */
+    uint8_t alpha_only;
+
     // Set once the slot's storage has been re-homed in VRAM so it can serve as
     // a PICA render-target color buffer (see nova_texture_make_vram_target).
     // Stock glTexImage2D allocates linear RAM, which the GPU can't render into.
@@ -118,6 +127,7 @@ typedef struct {
     // you get ugly tiled repeat on screen, so we track it
     int generate_mipmap;   // GL_GENERATE_MIPMAP was set
     int max_level;         // GL_TEXTURE_MAX_LEVEL, -1 = not set
+    int min_lod;           // GL_TEXTURE_MIN_LOD (PICA has a real MIN_LOD field)
     int has_mipmap;        // real C3D_Tex have mips or no
     /* Which pyramid levels hold REAL data (bit N = level N uploaded/generated).
      * Manual glTexImage2D(level>0) chains fill this incrementally; LOD is
@@ -129,6 +139,12 @@ typedef struct {
      * per-texture (fixed 5.8 in the LOD_BIAS register); ours feeds
      * C3D_TexSetLodBias. Negative sharpens (later mip switch). */
     float lod_bias;
+
+    /* GL_TEXTURE_BORDER_COLOR. Consumed by apply_slot_params_to_tex when a wrap
+     * mode is GL_CLAMP_TO_BORDER (PICA's TX_ADM_CLBD); packed into C3D_Tex.border,
+     * which citro3d emits to GPUREG_TEXUNIT*_BORDER_COLOR on every bind.
+     * Defaults to transparent black, per the GL spec. */
+    float border_color[4];
 
     /* Cube-map support (GL_TEXTURE_CUBE_MAP). When is_cube is set, `tex` was
      * created with C3D_TexInitCube and its 6 face buffers live in `cube`
@@ -146,7 +162,37 @@ typedef struct {
      * stored again. Both reset with the slot memset in glGenTextures. */
     uint32_t rt_last_hash;
     uint8_t rt_volatile;
+
+    /* Offline .nsw cache self-heal (texture.c s_nsw_retry). A cache load that
+     * failed under memory pressure (cell-transition allocation storm) records
+     * its path-hash here and queues the slot; novaSwapBuffers re-attempts it
+     * once the transition's deferred frees have been collected. The host
+     * engine (OSG) uploads a texture exactly once and never retries a silent
+     * failure, so without this a transient OOM loses the texture forever. */
+    uint32_t nsw_hash;
+    uint8_t  nsw_pending;
+
+    /* ---- LRU residency (mem.c) ----
+     * last_used_frame: stamped in apply_gpu_state for every unit the draw
+     * actually samples — the LRU key.
+     * disk_src/disk_hash: where a byte-exact copy of the CURRENT storage
+     * lives on SD (NOVA_TEX_DISK_*), i.e. whether this slot is evictable.
+     * Cleared by any CPU/GPU write that diverges the storage from the disk
+     * copy (glTexSubImage2D, manual mips, FBO rendering, copy-to-texture).
+     * evicted: storage freed; nova_tex_ensure_resident reloads lazily.
+     * restore_next_try: frame gate so a failing reload doesn't hit the SD
+     * card on every draw. */
+    uint32_t last_used_frame;
+    uint32_t disk_hash;
+    uint8_t  disk_src;      /* NOVA_TEX_DISK_* */
+    uint8_t  evicted;
+    uint32_t restore_next_try;
 } TexSlot;
+
+/* disk_src values: which .nsw namespace holds this texture's bytes. */
+#define NOVA_TEX_DISK_NONE    0
+#define NOVA_TEX_DISK_OFFLINE 1   /* <cache>/<hash>.nsw    (path-hash)    */
+#define NOVA_TEX_DISK_RT      2   /* <cache>/rt/<hash>.nsw (content-hash) */
 
 /* Where a VBO's data store physically lives. LINEAR is GPU-fetchable (the
  * zero-copy draw paths may point PICA straight at it); HEAP is the linear-
@@ -182,6 +228,11 @@ typedef struct {
     int in_use;
     C3D_RenderTarget *target;
     GLuint color_tex_id;
+    /* Set when the app attached a depth/stencil renderbuffer or texture.
+     * Targets are created WITHOUT a depth buffer until then — color-only
+     * RTT passes (global-map overlay, GUI render-textures) otherwise pay
+     * 2 bytes/pixel of VRAM for a depth buffer they never test against. */
+    uint8_t wants_depth;
 } FBOSlot;
 
 typedef enum {
@@ -317,6 +368,13 @@ extern struct NovaState {
     int uLoc_projection_clipspace;
     int clipspace_mode_enabled;
 
+    /* Cube-map variant: emits the third texture coordinate through the
+     * texcoord0w output semantic, which is the ONLY way to address a cube map
+     * on PICA. Selected when unit 0 has a cube texture bound. */
+    DVLB_s *shader_cube_dvlb;
+    shaderProgram_s shader_cube_program;
+    int uLoc_mvp_cube;
+
     /* Lighting variant: outputs view + normalquat; PICA HW fragment lighting
      * (C3D_LightEnv) does the per-pixel maths. Selected when GL_LIGHTING is on
      * AND a normal array is bound. */
@@ -375,6 +433,13 @@ extern struct NovaState {
     int mv_sp;
     C3D_Mtx tex_stack[NOVA_MATRIX_STACK];
     int tex_sp;
+    /* GLES1 keeps one texture-matrix stack PER UNIT (selected by
+     * glActiveTexture). Only unit 0's matrix reaches the shader, but the
+     * other units still need isolated stacks: a game configuring a detail
+     * layer's matrix on unit 1 must not clobber unit 0's (that exact clobber
+     * turned every multi-textured mesh into a clamped corner-texel smear). */
+    C3D_Mtx tex_stack_aux[2][NOVA_MATRIX_STACK];
+    int tex_sp_aux[2];
     int matrices_dirty;
     /* Per-stack dirty bits. matrices_dirty stays as the OR for callers that
      * need a single dirty signal (e.g. fog distance recompute), but the
@@ -384,6 +449,13 @@ extern struct NovaState {
     int proj_dirty;
     int mv_dirty;
     int tex_mtx_dirty;
+    /* Unit-0 NPOT UV compensation currently baked into the uploaded texmtx
+     * (1.0/1.0 = none). PICA pads NPOT storage to POT; the logical content
+     * only covers [0,w/pot_w]x[0,h/pot_h] of UV space, so clients sampling
+     * [0,1] (real-GL semantics) need the coords scaled down. Updated per
+     * apply_gpu_state from the unit-0 slot; a change re-dirties the tex
+     * matrix. See the NPOT block at the top of apply_gpu_state. */
+    float npot_su0, npot_sv0;
 
     float cur_color[4];
     uint32_t cur_color_packed;
@@ -395,6 +467,15 @@ extern struct NovaState {
      * so these are stored as real, queryable state (like cur_normal) ready for
      * that path — the setter functions themselves are fully implemented. */
     int lighting_enabled;
+    /* GL_COLOR_MATERIAL: when enabled, the material components named by
+     * color_material_mode track the CURRENT colour instead of the glMaterial
+     * values. PICA has no per-vertex material — both the DMP driver and citro3d
+     * pre-multiply material x light on the CPU into per-light registers — so
+     * this resolves at draw granularity from g.cur_color. See
+     * nova_apply_light_env. */
+    int color_material_enabled;
+    GLenum color_material_face;
+    GLenum color_material_mode;
     float mat_ambient[4];
     float mat_diffuse[4];
     float mat_specular[4];
@@ -414,13 +495,38 @@ extern struct NovaState {
     int texture_2d_enabled_unit[3];
     int tex_next_id;
 
-    VBOSlot vbos[NOVA_MAX_VBOS];
+    /* VBO table — DYNAMIC since 2026-07-09 (was VBOSlot[8192] in .bss).
+     * MinecraftPE pre-creates 26136 chunk VBOs at startup; the static table
+     * overflowed, glGenBuffers latched a sticky GL_OUT_OF_MEMORY, and the
+     * game's first glGetError (a texture upload check) exit(1)'d on it.
+     * The table now starts small (first ensure = 1024 slots, lazily heap-
+     * allocated — small ports pay ~36KB instead of 256KB .bss) and doubles up
+     * to NOVA_VBO_HARD_MAX. The NOVA_MAX_VBOS macro is redirected below to
+     * vbo_capacity, so every existing `id < NOVA_MAX_VBOS` guard is
+     * automatically a capacity check — an id beyond the table always fails
+     * guards instead of indexing out of bounds. */
+    VBOSlot *vbos;
+    int vbo_capacity;
+    int vbo_next_hint;        /* glGenBuffers scan start — O(1) amortized mass
+                               * creation instead of the old O(n^2) full scan */
     GLuint bound_array_buffer;
     GLuint bound_element_array_buffer;
     int vbo_next_id;
 
     // live client array state. when a VAO is bound this is that VAO arrays.
     NovaVertArray va_vertex, va_texcoord, va_color, va_normal;
+
+    /* Client texcoord arrays for units 1..N-1 (index [unit-1]). `va_texcoord`
+     * above stays the unit-0 array — every existing fast path keeps reading
+     * it. glClientActiveTexture routes glTexCoordPointer / the client-state
+     * enables here for unit > 0. NovaGL's vertex shaders emit ONE texcoord
+     * for all samplers, so a unit whose OWN array is enabled (a second UV
+     * set — Irrlicht lightmaps) cannot be sampled honestly: apply_gpu_state
+     * drops that unit's TEV stage instead of letting it sample garbage with
+     * unit-0 UVs. Before this, glTexCoordPointer ignored the client unit and
+     * the LIGHTMAP UVs simply overwrote the base UVs for everything
+     * (Sandstorm: white/black shimmering world geometry). */
+    NovaVertArray va_texcoord_aux[NOVA_MAX_TEXTURE_UNITS - 1];
 
     // VAO pool. slot 0 = default VAO storage, bound_vao 0 means default.
     VAOSlot vaos[NOVA_MAX_VAOS];
@@ -554,6 +660,11 @@ extern struct NovaState {
                                * frame — a second drain in the same frame is both
                                * wasteful (extra partial present) and a hang risk.
                                * Reset to 0 in novaSwapBuffers. */
+    /* Nonzero between C3D_FrameBegin and C3D_FrameEnd. citro3d's
+     * C3D_RenderTargetDelete calls svcBreak(USERBREAK_PANIC) when invoked
+     * inside an open frame (renderqueue.c), so every target-freeing path has to
+     * check this first. Maintained at all seven Frame{Begin,End} sites. */
+    int in_frame;
     int p3d_pending;          /* nonzero: draw commands were submitted since the
                                * last completed gspWaitForP3D. Guards every
                                * FrameSplit+WaitForP3D pair: splitting an EMPTY
@@ -609,6 +720,22 @@ extern struct NovaState {
     void *tex_staging;
     int tex_staging_size;
 
+    /* novaSetTextureRamSaver: when > 0, glTexImage2D stores byte-source
+     * colour textures whose (post-downscale) width or height reaches this
+     * value as RGBA4/RGB565 instead of RGBA8 — half the linear-RAM cost.
+     * 0 (default) keeps the historical RGBA8 behaviour. */
+    int tex_ram_saver_min_dim;
+
+    /* novaSetTextureMaxSize: uploads larger than this are downscaled to fit
+     * (0 = the PICA hardware limit, 1024). On a 400x240 screen a 512 cap is
+     * visually free and quarters the footprint of 1024^2 streamed art. */
+    int tex_max_size;
+
+    /* novaSetTexDownscale: every non-tiny upload is shrunk by this factor
+     * (2.0 = half width/height = quarter the memory). Content authored for
+     * a 800x480 phone screen displayed on 400x240 loses nothing at 2.0. */
+    float tex_downscale;
+
     uint16_t *static_quad_indices;
     int static_quad_count;
 
@@ -653,6 +780,14 @@ extern struct NovaState {
     NovaTevStageGL explicit_tev_stages[NOVA_TEV_MAX_STAGES];
 
     int line_smooth_enabled;
+    /* glLineWidth. PICA200 has no line primitive at all (the DMP driver rejects
+     * every non-triangle mode with GL_INVALID_ENUM), so NovaGL rasterizes lines
+     * by expanding each segment into a screen-space quad on the CPU — this is
+     * the quad's width in pixels. See nova_draw_lines_expanded in NovaGL.c. */
+    float line_width;
+    /* glPointSize. Same story as line_width: PICA has no point primitive, so
+     * GL_POINTS is expanded into screen-space quads of this size in pixels. */
+    float point_size;
 
     int current_eye; // 0 = left, 1 = right
     float stereo_depth;
@@ -673,6 +808,17 @@ extern struct NovaState {
     GLenum fast_idx_type;
 } g;
 
+/* See the vbos field: the internal "table size" is the live capacity, not the
+ * public constant. All `id < NOVA_MAX_VBOS` guards below/elsewhere therefore
+ * double as bounds checks against the current allocation. */
+#undef NOVA_MAX_VBOS
+#define NOVA_MAX_VBOS (g.vbo_capacity)
+#define NOVA_VBO_HARD_MAX 65536
+
+/* Grow the VBO table to hold at least `need` slots (new region zeroed).
+ * Returns 0 when the hard cap or the heap is exhausted. vbo.c. */
+int nova_vbo_table_ensure(int need);
+
 /* GL error semantics: glGetError must report the FIRST error generated since the
  * last query and hold it until queried (GL spec §2.5 / GLES 1.1 §2.5). Funnel every
  * error site through this so a later error never overwrites an earlier unread one.
@@ -683,6 +829,52 @@ static inline void gl_set_error(GLenum e) {
 
 void nova_fbo_gc_collect(void);
 void nova_fbo_gc_collect_all(void);
+
+/* ===[ Memory-mode policy layer (mem.c) ]===================================
+ * The public face is novaSetMemoryMode/novaSetTextureBudget/novaGetMemStats
+ * (NovaGL.h). Internals: */
+/* Once-per-frame policy tick — LRU texture eviction against the budget /
+ * linear low-water mark, cold-texture spill, ring shrink. Called from
+ * novaSwapBuffers BEFORE the ring repoint (so a shrunk slot buffer is picked
+ * up) and AFTER the GCs collect (so freed bytes are already visible). */
+void nova_mem_tick(void);
+/* Current mode (NOVA_MEM_*) — allocation-policy branch points read this. */
+int nova_mem_mode(void);
+/* Re-apply the mode's knob seeds onto g. nova_init_ex calls this right after
+ * its memset(&g,...) — otherwise a novaSetMemoryMode() issued BEFORE init
+ * would have its texture-knob seeds wiped. */
+void nova_mem_reapply_mode(void);
+/* Mode-derived texture-staging policy (utils.c reads these). */
+extern int nova_mem_staging_cap;
+extern int nova_mem_staging_floor;
+extern int nova_mem_staging_shrink_frames;
+
+/* ---- texture residency (texture.c) ---- */
+/* Reload an evicted slot's storage from its .nsw copy. Returns 1 when the
+ * slot is resident afterwards (also for slots that never were evicted).
+ * Throttled by slot->restore_next_try on failure. */
+int nova_tex_ensure_resident(GLuint id);
+/* Free a resident slot's storage keeping the metadata; marks it evicted.
+ * Caller must have validated evictability. Returns bytes released. */
+unsigned int nova_tex_evict_slot(GLuint id);
+/* One eviction sweep: evict least-recently-used evictable textures until
+ * `want_bytes` have been released or candidates run out (evict everything
+ * idle longer than min_age_frames when want_bytes == 0xFFFFFFFF). */
+unsigned int nova_tex_evict_pass(unsigned int want_bytes, uint32_t min_age_frames);
+/* RAM_SAVING spill: enqueue an SD store for up to `max_spills` cold textures
+ * that are NOT yet disk-backed, so a later pass can evict them. */
+void nova_tex_spill_pass(uint32_t min_age_frames, int max_spills);
+/* Storage bytes of a resident slot (all mip levels, fmt-aware). */
+unsigned int nova_tex_slot_bytes(const TexSlot *slot);
+/* 8x8 white fallback for draws that sample a non-resident texture — binding
+ * it prevents the "last bound texture smeared over everything" artifact.
+ * NULL when even 512B of linear RAM can't be had. */
+C3D_Tex *nova_missing_texture(void);
+/* Lifetime counters (defined in texture.c, read by novaGetMemStats). */
+extern unsigned int nova_stat_tex_evictions;
+extern unsigned int nova_stat_tex_restores;
+extern unsigned int nova_stat_tex_restore_fails;
+extern unsigned int nova_stat_tex_spills;
 
 /* Animated boot splashscreen (src/splashscreen.c). Runs synchronously at the
  * tail of nova_init_ex unless compiled out with -DNOVAGL_NO_SPLASHSCREEN=1

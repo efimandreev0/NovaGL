@@ -107,7 +107,13 @@ void glFogiv(GLenum pname, const GLint *params) {
     }
 }
 
-void glFogx(GLenum pname, GLfixed param) { glFogf(pname, (float) param / 65536.0f); }
+void glFogx(GLenum pname, GLfixed param) {
+    /* GL_FOG_MODE takes an enum, which must not be 16.16-scaled. */
+    if (pname == GL_FOG_MODE)
+        glFogi(pname, (GLint) param);
+    else
+        glFogf(pname, (float) param / 65536.0f);
+}
 
 // GL_EXT_fog_coord. we make fog from depth in the shader so per-vertex fog coord
 // is droped. keep the symbol so apps that just need it to link are happy, but

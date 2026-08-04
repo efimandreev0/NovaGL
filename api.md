@@ -40,6 +40,18 @@ These don't exist in stock GL. Use them.
 | `novaglGetProcAddress(name)` | ✅ Full | Extension function lookup table. O(N) scan, only called on init, fine. |
 | `novaglGetFuncName(func)` | ✅ Full | Debug helper: enum value → function name string. |
 
+### Memory management (src/mem.c)
+
+| Function | Status | Notes |
+|---|---|---|
+| `novaSetMemoryMode(mode)` | ✅ Full | `NOVA_MEM_PERFORMANCE` / `NOVA_MEM_BALANCED` (default) / `NOVA_MEM_RAM_SAVING`. Call BEFORE `nova_init()` to also get smaller ring seeds in RAM_SAVING. PERFORMANCE never evicts; BALANCED evicts cold disk-backed textures only under linear-heap pressure; RAM_SAVING adds an LRU texture budget, cold-texture spill to SD, 16-bit saver + 512px cap defaults, smaller staging, and ring shrink-back. |
+| `novaGetMemoryMode()` | ✅ Full | Returns the active mode. |
+| `novaSetTextureBudget(bytes)` | ✅ Full | Hard cap on resident texture bytes (0 = auto: unlimited except RAM_SAVING ≈ 18MB). Exceeding it evicts least-recently-DRAWN disk-backed textures; they lazily reload from the `.nsw` cache on their next draw. |
+| `novaMemReclaim(aggressive)` | ✅ Full | One-call trim for level changes / `onTrimMemory`. `aggressive=1` also drains the GPU and collects every deferred-free bucket (stalls — partial present). Returns bytes released. |
+| `novaGetMemStats(&stats)` | ✅ Full | `NovaMemStats`: linear/VRAM/heap free, resident texture bytes + counts, VBO bytes (linear vs heap fallback), ring/staging bytes, eviction/restore/spill counters. Print it when hunting OOMs. |
+
+The LRU machinery rides on the `.nsw` texture cache: **set `nova_texture_cache_set_directory()` or nothing can be evicted/restored.** Textures become evictable when a byte-exact copy of their converted payload is on SD — from the offline bake, the runtime content store (now also keyed on COMPRESSED PVRTC/DXT payloads, so level reloads skip the CPU decode entirely), or the RAM_SAVING background spill. Any write that diverges storage from the disk copy (glTexSubImage2D, FBO rendering, glCopyTex*, manual mips) automatically un-marks it.
+
 ---
 
 ## GLFW Gamepad State

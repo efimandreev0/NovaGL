@@ -16,9 +16,13 @@ static inline void mark_cur_dirty(void) {
     switch (g.matrix_mode) {
         case GL_PROJECTION: g.proj_dirty = 1;    break;
         case GL_TEXTURE:
-            g.tex_mtx_dirty = 1;
-            g.tex_mtx_is_identity = 0;
-            g.tex_mtx_identity_stack[g.tex_sp] = 0;
+            /* Only unit 0's matrix feeds the shader; edits to the aux units'
+             * stacks must not disturb its dirty/identity tracking. */
+            if (g.active_texture_unit == 0) {
+                g.tex_mtx_dirty = 1;
+                g.tex_mtx_is_identity = 0;
+                g.tex_mtx_identity_stack[g.tex_sp] = 0;
+            }
             break;
         default:            g.mv_dirty = 1;      break;
     }
@@ -40,7 +44,7 @@ void glLoadIdentity(void) {
     mark_cur_dirty();
     /* The mark_cur_dirty above clears tex_mtx_is_identity for GL_TEXTURE
      * mutations, but glLoadIdentity is the one mutation that restores it. */
-    if (g.matrix_mode == GL_TEXTURE) {
+    if (g.matrix_mode == GL_TEXTURE && g.active_texture_unit == 0) {
         g.tex_mtx_is_identity = 1;
         g.tex_mtx_identity_stack[g.tex_sp] = 1;
     }
@@ -51,7 +55,7 @@ void glPushMatrix(void) {
     C3D_Mtx *stack = cur_stack();
     if (*sp < NOVA_MATRIX_STACK - 1) {
         Mtx_Copy(&stack[*sp + 1], &stack[*sp]);
-        if (g.matrix_mode == GL_TEXTURE) {
+        if (g.matrix_mode == GL_TEXTURE && g.active_texture_unit == 0) {
             g.tex_mtx_identity_stack[*sp + 1] = g.tex_mtx_identity_stack[*sp];
         }
         (*sp)++;
@@ -68,7 +72,7 @@ void glPopMatrix(void) {
     /* mark_cur_dirty force-clears tex_mtx_is_identity on GL_TEXTURE mode;
      * restore from the per-slot stack after, so popping back to identity
      * keeps the basic shader path available. */
-    if (g.matrix_mode == GL_TEXTURE) {
+    if (g.matrix_mode == GL_TEXTURE && g.active_texture_unit == 0) {
         g.tex_mtx_is_identity = g.tex_mtx_identity_stack[*sp];
     }
 }
@@ -153,6 +157,15 @@ void glLoadMatrixf(const GLfloat *m) {
 }
 
 void glOrthof(GLfloat left, GLfloat right, GLfloat bottom, GLfloat top, GLfloat near_val, GLfloat far_val) {
+    /* Spec: left==right, bottom==top or near==far is GL_INVALID_VALUE and the
+     * matrix is left untouched. Without the guard the reciprocals below are
+     * ±inf, every element of the current matrix turns into inf/NaN, and the
+     * whole scene silently disappears for the rest of the frame — with no error
+     * to point at. */
+    if (right == left || top == bottom || far_val == near_val) {
+        gl_set_error(GL_INVALID_VALUE);
+        return;
+    }
     float inv_w = 1.0f / (right - left);
     float inv_h = 1.0f / (top - bottom);
     float inv_d = 1.0f / (far_val - near_val);
@@ -164,6 +177,14 @@ void glOrthof(GLfloat left, GLfloat right, GLfloat bottom, GLfloat top, GLfloat 
 }
 
 void glFrustumf(GLfloat left, GLfloat right, GLfloat bottom, GLfloat top, GLfloat near_val, GLfloat far_val) {
+    /* Spec: near<=0, far<=0, near==far, left==right or bottom==top is
+     * GL_INVALID_VALUE with the matrix unchanged (same NaN-poisoning hazard as
+     * glOrthof — a projection built from a zero near plane blanks the scene). */
+    if (near_val <= 0.0f || far_val <= 0.0f ||
+        right == left || top == bottom || far_val == near_val) {
+        gl_set_error(GL_INVALID_VALUE);
+        return;
+    }
     float n = near_val, f = far_val;
     float inv_w = 1.0f / (right - left);
     float inv_h = 1.0f / (top - bottom);

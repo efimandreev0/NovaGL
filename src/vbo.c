@@ -191,6 +191,23 @@ void vbo_convert_slot_to_raw(VBOSlot *slot) {
         GSPGPU_FlushDataCache(slot->data, (u32) slot->size);
 }
 
+/* Grow the dynamic VBO table (see context.h). New slots are zeroed, so every
+ * `in_use`/`allocated` probe on them reads false. Doubling keeps realloc
+ * count logarithmic even for MinecraftPE's 26k-buffer startup burst. */
+int nova_vbo_table_ensure(int need) {
+    if (need <= g.vbo_capacity) return 1;
+    if (need > NOVA_VBO_HARD_MAX) return 0;
+    int newcap = g.vbo_capacity > 0 ? g.vbo_capacity : 1024;
+    while (newcap < need) newcap <<= 1;
+    if (newcap > NOVA_VBO_HARD_MAX) newcap = NOVA_VBO_HARD_MAX;
+    VBOSlot *nt = (VBOSlot *) realloc(g.vbos, (size_t) newcap * sizeof(VBOSlot));
+    if (!nt) return 0;
+    memset(nt + g.vbo_capacity, 0, (size_t) (newcap - g.vbo_capacity) * sizeof(VBOSlot));
+    g.vbos = nt;
+    g.vbo_capacity = newcap;
+    return 1;
+}
+
 void glGenBuffers(GLsizei n, GLuint *buffers) {
     if (n < 0) {
         gl_set_error(GL_INVALID_VALUE);
@@ -198,34 +215,41 @@ void glGenBuffers(GLsizei n, GLuint *buffers) {
     }
     if (!buffers) return;
     for (GLsizei i = 0; i < n; i++) {
-        GLuint id = 1;
-        while (id < NOVA_MAX_VBOS && g.vbos[id].in_use) {
-            id++;
+        GLuint id = 0;
+        int cap = NOVA_MAX_VBOS; /* = live capacity */
+        /* Scan from the hint (last handed-out id + 1) — mass creation is then
+         * O(1) per name instead of the old always-from-1 O(n^2) full scan
+         * (26k names used to cost ~340M probes at MinecraftPE startup). */
+        int start = (g.vbo_next_hint >= 1 && g.vbo_next_hint < cap) ? g.vbo_next_hint : 1;
+        for (int probe = start; probe < cap; probe++) {
+            if (!g.vbos[probe].in_use) { id = (GLuint) probe; break; }
         }
-        if (id == NOVA_MAX_VBOS) {
+        if (!id) {
+            /* Wrap: reuse ids freed below the hint. */
+            for (int probe = 1; probe < start; probe++) {
+                if (!g.vbos[probe].in_use) { id = (GLuint) probe; break; }
+            }
+        }
+        if (!id) {
+            /* Table full — grow it (first grow allocates the initial table). */
+            int old_cap = cap;
+            if (nova_vbo_table_ensure(cap > 0 ? cap * 2 : 1024)) {
+                id = (GLuint) (old_cap > 0 ? old_cap : 1);
+                printf("[NOVA] VBO table grew to %d slots\n", g.vbo_capacity);
+            }
+        }
+        if (!id) {
             gl_set_error(GL_OUT_OF_MEMORY);
-            buffers[i] = 0;
-            break;
+            /* Zero the WHOLE remainder — the old `break` left buffers[i+1..]
+             * uninitialized and callers read garbage names out of them. */
+            for (; i < n; i++) buffers[i] = 0;
+            return;
         }
 
         memset(&g.vbos[id], 0, sizeof(g.vbos[id]));
         g.vbos[id].in_use = 1;
+        g.vbo_next_hint = (int) id + 1;
         buffers[i] = id;
-
-        /* High-water-mark breadcrumb (change 4): NOVA_MAX_VBOS was shrunk to
-         * reclaim .bss. Warn ONCE if the live-id high-water passes 75% of the
-         * cap so an over-small table is noticed before allocations start
-         * failing. `id` is the largest slot index handed out so far this run. */
-        {
-            static int s_vbo_hiwater = 0;
-            static int s_warned_75 = 0;
-            if ((int) id > s_vbo_hiwater) s_vbo_hiwater = (int) id;
-            if (!s_warned_75 && s_vbo_hiwater > (NOVA_MAX_VBOS * 3) / 4) {
-                printf("[NOVA] VBO high-water %d/%d (>75%% of NOVA_MAX_VBOS) — table may be too small.\n",
-                       s_vbo_hiwater, NOVA_MAX_VBOS);
-                s_warned_75 = 1;
-            }
-        }
     }
 }
 
@@ -249,6 +273,8 @@ void glDeleteBuffers(GLsizei n, const GLuint *buffers) {
             VBOSlot *slot = &g.vbos[id];
             free_vbo_storage(slot);
             slot->in_use = 0;
+            /* Freed a low id — let glGenBuffers find it again. */
+            if ((int) id < g.vbo_next_hint) g.vbo_next_hint = (int) id;
 
             if (g.bound_array_buffer == id) g.bound_array_buffer = 0;
             if (g.bound_element_array_buffer == id) g.bound_element_array_buffer = 0;
@@ -264,8 +290,12 @@ void glBindBuffer(GLenum target, GLuint buffer) {
     }
     /* GLES 1.1 / compat: binding an unused non-zero name CREATES the buffer
      * object (so glGenBuffers, glIsBuffer and glBufferData all agree, and
-     * glGenBuffers can no longer hand out a name already in use here). */
-    if (buffer != 0 && buffer < NOVA_MAX_VBOS && !g.vbos[buffer].in_use) {
+     * glGenBuffers can no longer hand out a name already in use here).
+     * Arbitrary app-chosen names may land beyond the current table — grow it
+     * (silently no-op past the hard cap; glBufferData then reports OOM). */
+    if (buffer != 0 && buffer < NOVA_VBO_HARD_MAX &&
+        ((int) buffer < NOVA_MAX_VBOS || nova_vbo_table_ensure((int) buffer + 1)) &&
+        !g.vbos[buffer].in_use) {
         memset(&g.vbos[buffer], 0, sizeof(g.vbos[buffer]));
         g.vbos[buffer].in_use = 1;
     }

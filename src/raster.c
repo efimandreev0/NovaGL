@@ -16,6 +16,15 @@ void glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
         gl_set_error(GL_INVALID_VALUE);
         return;
     }
+    /* DMP parity: the CTR driver rejects negative viewport origins with
+     * GL_INVALID_VALUE (its transformstate validator). PICA's viewport
+     * registers are unsigned, so passing them through wrapped to garbage
+     * anyway — refusing the call is both original-driver behaviour and
+     * strictly safer. */
+    if (x < 0 || y < 0) {
+        gl_set_error(GL_INVALID_VALUE);
+        return;
+    }
     /* Redundant-set filter (DMP does this in every state setter): engines
      * re-send the same viewport every frame/camera. Skipping the re-apply also
      * skips a nova_batch_flush — a batched PD run survives a no-op glViewport. */
@@ -34,17 +43,10 @@ void glViewport(GLint x, GLint y, GLsizei width, GLsizei height) {
     g.vp_w = width;
     g.vp_h = height;
 
-    if (g.bound_fbo == 0) {
-        C3D_SetViewport(y, x, height, width);
-    } else {
-        C3D_SetViewport(x, y, width, height);
-    }
-    g.vp_applied_x = x;
-    g.vp_applied_y = y;
-    g.vp_applied_w = width;
-    g.vp_applied_h = height;
-    g.vp_applied_fbo0 = fbo0;
-    g.vp_applied_valid = 1;
+    /* Screen path mirrors the x-origin around the logical screen width (the
+     * sideways tilt reverses that axis); FBO path passes through. Shared with
+     * every other viewport re-emit site — see nova_reapply_viewport. */
+    nova_reapply_viewport();
 }
 
 void glScissor(GLint x, GLint y, GLsizei width, GLsizei height) {
@@ -86,8 +88,13 @@ static int is_valid_blend_factor(GLenum f, int is_src) {
             /* Constant-colour factors (glBlendColor); valid on both ends. */
             return 1;
         case GL_SRC_ALPHA_SATURATE:
-            /* ES 1.1: valid for src only. */
-            return is_src;
+            /* PICA200 encodes SRC_ALPHA_SATURATE (factor 0xe) for BOTH the
+             * source and destination slots, and the DMP CTR driver accepts it
+             * on all four (fragopstate.c glBlendFuncSeparate). Rejecting it on
+             * the dst end made the whole glBlendFunc call a no-op — the app's
+             * blend state silently stayed at whatever was set before. */
+            (void) is_src;
+            return 1;
         default:
             return 0;
     }
@@ -318,10 +325,27 @@ void glPolygonOffset(GLfloat factor, GLfloat units) {
 }
 
 void glLineWidth(GLfloat width) {
-    /* PICA has no programmable line width (always 1px), but a non-positive
-     * width is still GL_INVALID_VALUE. */
-    if (width <= 0.0f) gl_set_error(GL_INVALID_VALUE);
+    if (width <= 0.0f) {
+        gl_set_error(GL_INVALID_VALUE);
+        return;
+    }
+    /* Honoured for real now: NovaGL expands line primitives into screen-space
+     * quads on the CPU (nova_draw_lines_expanded), so the width is the quad's
+     * thickness in pixels. Clamped to the range glGet reports. */
+    g.line_width = clampf(width, 1.0f, 16.0f);
 }
+
+void glPointSize(GLfloat size) {
+    if (size <= 0.0f) {
+        gl_set_error(GL_INVALID_VALUE);
+        return;
+    }
+    /* Real state now: GL_POINTS is rasterized as a screen-space quad of this
+     * many pixels (nova_draw_points_expanded). */
+    g.point_size = clampf(size, 1.0f, 64.0f);
+}
+
+void glPointSizex(GLfixed size) { glPointSize((GLfloat) size / 65536.0f); }
 
 void glPolygonMode(GLenum face, GLenum mode) {
     /* No wireframe/point fill on PICA (no-op), but enums must be validated. */
@@ -384,6 +408,7 @@ void glStencilFunc(GLenum func, GLint ref, GLuint mask) {
     g.gpu_stencil_func = stencil_func_to_gpu(func);
     g.stencil_ref  = ref;
     g.stencil_mask = mask;
+    nova_batch_flush(); /* eager C3D write — queued draws keep the old state */
     C3D_StencilTest(g.stencil_test_enabled, stencil_func_to_gpu(func),
                     ref, (u8)mask, (u8)g.stencil_write_mask);
 }
@@ -391,6 +416,7 @@ void glStencilFunc(GLenum func, GLint ref, GLuint mask) {
 void glStencilMask(GLuint mask) {
     if (g.stencil_write_mask == mask) return;
     g.stencil_write_mask = mask;
+    nova_batch_flush(); /* eager C3D write — queued draws keep the old state */
     C3D_StencilTest(g.stencil_test_enabled, stencil_func_to_gpu(g.stencil_func),
                     g.stencil_ref, (u8)g.stencil_mask, (u8)mask);
 }
@@ -409,6 +435,7 @@ void glStencilOp(GLenum fail, GLenum zfail, GLenum zpass) {
     g.gpu_stencil_op_fail = stencil_op_to_gpu(fail);
     g.gpu_stencil_op_zfail = stencil_op_to_gpu(zfail);
     g.gpu_stencil_op_zpass = stencil_op_to_gpu(zpass);
+    nova_batch_flush(); /* eager C3D write — queued draws keep the old state */
     C3D_StencilOp(stencil_op_to_gpu(fail), stencil_op_to_gpu(zfail), stencil_op_to_gpu(zpass));
 }
 #endif

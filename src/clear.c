@@ -50,10 +50,46 @@ static void nova_clear_quad(int clear_color, int clear_depth) {
     C3D_AlphaBlend(GPU_BLEND_ADD, GPU_BLEND_ADD, GPU_ONE, GPU_ZERO, GPU_ONE, GPU_ZERO);
     C3D_CullFace(GPU_CULL_NONE);
 
+    /* glClear ignores the VIEWPORT — it covers the whole buffer — so override
+     * the viewport to the full target for the quad's draw and restore it after.
+     * Without that, the two clear paths (selected by the invisible
+     * g.p3d_pending condition) would clear different regions. */
+    if (g.current_target) {
+        C3D_FrameBuf *fb = &g.current_target->frameBuf;
+        C3D_SetViewport(0, 0, fb->width, fb->height);
+    }
+    /* The viewport override above makes the NDC quad cover the whole surface,
+     * which is what an unscissored glClear must do. The SCISSOR, on the other
+     * hand, genuinely applies: GLES2 §4.2.3 says clearing is limited by the
+     * scissor box. (The DMP driver ignores it — its fbwiper memfills the entire
+     * surface — but that is a documented DMP non-conformance, and ports come
+     * from conformant desktop/mobile drivers that scissor their clears.) */
+    if (g.scissor_test_enabled)
+        nova_apply_scissor_box();
+    else
+        C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
+
     /* PICA200 clip-space Z is [-w, 0] (inverted vs GL).
      * GL far plane (1.0) maps to PICA 0.0
-     * GL near plane (0.0) maps to PICA -1.0 */
-    float pica_z = g.clear_depth - 1.0f;
+     * GL near plane (0.0) maps to PICA -1.0
+     *
+     * The quad's z runs through the CURRENT DepthMap (scale = -(f-n),
+     * offset = 1-f, see apply_depth_map), while the memfill path writes the
+     * raw buffer value 1-clear_depth. Invert the map so both paths store the
+     * same value for any glDepthRange, not just the default (0,1). */
+    float dm_scale = -(g.depth_far - g.depth_near);
+    float dm_offset = 1.0f - g.depth_far;
+    float want = 1.0f - g.clear_depth; /* raw value the memfill path writes */
+    float pica_z;
+    float dm_abs = dm_scale < 0.0f ? -dm_scale : dm_scale;
+    if (dm_abs > 1e-6f)
+        pica_z = (want - dm_offset) / dm_scale;
+    else
+        pica_z = g.clear_depth - 1.0f; /* degenerate range (n==f): legacy value */
+    /* NDC z outside [-1, 0] would clip the quad away entirely — clamp; the
+     * depth range map saturates the written value to the same endpoint. */
+    if (pica_z < -1.0f) pica_z = -1.0f;
+    if (pica_z > 0.0f) pica_z = 0.0f;
     float r = g.clear_r, gc = g.clear_g, b = g.clear_b, a = g.clear_a;
 
     float quad_verts[4 * 8] = {
@@ -99,8 +135,13 @@ static void nova_clear_quad(int clear_color, int clear_depth) {
     }
 
     /* The quad clear clobbered TEV, Depth, Blend, and Shader states.
-     * Invalidate the cache so the next draw forces a clean re-push. */
+     * Invalidate the cache so the next draw forces a clean re-push.
+     * (NOVA_DIRTY_ALL includes the scissor we disabled above — it re-applies
+     * with the next draw's apply_gpu_state.) */
     nova_invalidate_state_cache();
+    /* The viewport register has no dirty-bit path: re-emit the GL viewport
+     * now or the full-target override above leaks into subsequent draws. */
+    nova_reapply_viewport();
 }
 
 void glClear(GLbitfield mask) {
@@ -108,6 +149,14 @@ void glClear(GLbitfield mask) {
      * clear must not happen. (GL_ACCUM_BUFFER_BIT doesn't exist in ES.) */
     if (mask & ~(GLbitfield)(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) {
         gl_set_error(GL_INVALID_VALUE);
+        return;
+    }
+
+    /* Same completeness rule as a draw (DMP validates IF_GL_FRAMEBUFFER at the
+     * top of glClear): clearing an incomplete FBO would wipe whatever target is
+     * still current — normally the screen. */
+    if (!nova_draw_target_complete()) {
+        gl_set_error(GL_INVALID_FRAMEBUFFER_OPERATION);
         return;
     }
 
@@ -175,7 +224,13 @@ void glClear(GLbitfield mask) {
          *
          * Note: Stencil clears fall back to the hardware fill to guarantee
          * exact interleaved D24S8 semantics without mutating StencilOp state. */
-        if (g.p3d_pending && !want_stencil) {
+        /* A scissored clear MUST go through the quad path: the GX memory fill
+         * writes the whole surface and cannot be masked. Stencil is the one
+         * exception — the quad cannot write the stencil half of D24S8, so a
+         * stencil clear still takes the fill and (like the DMP driver) ignores
+         * the scissor; that combination is vanishingly rare. */
+        int need_scissored_clear = g.scissor_test_enabled && !nova_scissor_covers_target();
+        if ((g.p3d_pending || need_scissored_clear) && !want_stencil) {
             int do_color = color_writable && (mask & GL_COLOR_BUFFER_BIT);
             nova_clear_quad(do_color, want_depth);
         } else {
@@ -190,8 +245,10 @@ void glClear(GLbitfield mask) {
          * a later sample of it splits first (same rule as draws, utils.c §7). */
         if ((bits & C3D_CLEAR_COLOR) && g.bound_fbo != 0 && g.bound_fbo < NOVA_MAX_FBOS) {
             GLuint ctex = g.fbos[g.bound_fbo].color_tex_id;
-            if (ctex > 0 && ctex < NOVA_MAX_TEXTURES)
+            if (ctex > 0 && ctex < NOVA_MAX_TEXTURES) {
                 g.textures[ctex].written_pending_split = 1;
+                g.textures[ctex].disk_src = NOVA_TEX_DISK_NONE; /* GPU write diverges from disk copy */
+            }
         }
     }
 }

@@ -191,6 +191,33 @@ typedef void *(*GLADloadproc)(const char *name);
 #define GL_TEXTURE_CUBE_MAP_POSITIVE_Z  0x8519
 #define GL_TEXTURE_CUBE_MAP_NEGATIVE_Z  0x851A
 
+/* State-query pnames desktop ports save/restore around their own draws.
+ * glGetIntegerv answers the ones NovaGL tracks; unknown ones return 0. */
+#ifndef GL_ACTIVE_TEXTURE
+#define GL_ACTIVE_TEXTURE               0x84E0
+#endif
+#ifndef GL_TEXTURE_BINDING_2D
+#define GL_TEXTURE_BINDING_2D           0x8069
+#endif
+#ifndef GL_ARRAY_BUFFER_BINDING
+#define GL_ARRAY_BUFFER_BINDING         0x8894
+#endif
+#ifndef GL_ELEMENT_ARRAY_BUFFER_BINDING
+#define GL_ELEMENT_ARRAY_BUFFER_BINDING 0x8895
+#endif
+#ifndef GL_VERTEX_ARRAY_BINDING
+#define GL_VERTEX_ARRAY_BINDING         0x85B5
+#endif
+#ifndef GL_CURRENT_PROGRAM
+#define GL_CURRENT_PROGRAM              0x8B8D
+#endif
+#ifndef GL_COLOR_CLEAR_VALUE
+#define GL_COLOR_CLEAR_VALUE            0x0C22
+#endif
+#ifndef GL_NUM_EXTENSIONS
+#define GL_NUM_EXTENSIONS               0x821D
+#endif
+
 #define GL_FOG_MODE                 0x0B65
 #define GL_FOG_DENSITY              0x0B62
 #define GL_FOG_START                0x0B63
@@ -320,6 +347,10 @@ typedef void *(*GLADloadproc)(const char *name);
 #define GL_REPEAT                   0x2901
 #define GL_CLAMP_TO_EDGE            0x812F
 #define GL_CLAMP_TO_BORDER          0x812D
+/* Border colour used by GL_CLAMP_TO_BORDER. Real PICA hardware state: it lands
+ * in GPUREG_TEXUNIT*_BORDER_COLOR via C3D_Tex.border. Four-component parameter,
+ * so it must be set through glTexParameterfv / glTexParameteriv. */
+#define GL_TEXTURE_BORDER_COLOR     0x1004
 #define GL_MIRRORED_REPEAT          0x8370
 
 #define GL_RED                      0x1903
@@ -359,6 +390,8 @@ typedef void *(*GLADloadproc)(const char *name);
 /* Texture parameters / state queries not in OpenGL ES 1.1 */
 #define GL_GENERATE_MIPMAP                 0x8191
 #define GL_TEXTURE_MAX_LEVEL               0x813D
+#define GL_TEXTURE_MIN_LOD                 0x813A
+#define GL_TEXTURE_MAX_LOD                 0x813B
 #define GL_TEXTURE_MAX_ANISOTROPY_EXT      0x84FE
 #define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT  0x84FF
 
@@ -556,6 +589,17 @@ typedef void *(*GLADloadproc)(const char *name);
 /* Alpha combine function */
 #define GL_COMBINE_ALPHA_ARB              GL_COMBINE_ALPHA
 #define GL_INTERPOLATE                    0x8575
+/* GL_ADD_SIGNED and GL_DOT3_RGB are core GLES1/ARB texture-combine functions
+ * with dedicated PICA200 combiner opcodes (3 and 6 — see the DMP CTR driver's
+ * shadermanager.c TEXENV*_COMBINE_RGB table). They were missing here entirely,
+ * so glTexEnv(GL_COMBINE_RGB, ...) with either of them silently fell through to
+ * GPU_REPLACE: the stage discarded its inputs and passed the texture straight
+ * through. Detail-texture and bump/DOT3 passes were the visible casualties. */
+#define GL_ADD_SIGNED                     0x8574
+#define GL_ADD_SIGNED_ARB                 0x8574
+#define GL_DOT3_RGB                       0x86AE
+#define GL_DOT3_RGB_ARB                   0x86AE
+#define GL_DOT3_RGBA                      0x86AF
 #define GL_SUBTRACT                       0x84E7
 /* NovaGL extension: PICA's GPU_MULTIPLY_ADD combine func — out = (s0*s1)+s2.
  * Standard GL_COMBINE has no equivalent; valid in NovaTevStageGL.combine_*
@@ -661,12 +705,22 @@ void novaSetAutoSplitDraws(int draws);
 /* ------------------------------------------------------------------------
  * PICA200 hardware GAS — volumetric smoke (GL_DMP_gas port, src/gas.c)
  * ------------------------------------------------------------------------
- * Two-pass hardware smoke. Pass 1: render smoke geometry into an RGBA8 FBO
- * between novaGasBeginAccumulation()/novaGasEndAccumulation() — the GPU
- * accumulates per-pixel density instead of colour. Pass 2: bind that FBO's
- * texture (GL_REPLACE), call novaGasShading(1, ...), draw a fullscreen quad
- * with blending — the fog/gas unit converts density to colour through the
- * 9-point LUT. See the worked example at the top of src/gas.c.
+ * NOTE FIRST: ordinary game smoke — alpha-blended textured billboards, the
+ * way every PC/Switch GL game does it — needs NONE of this. That renders
+ * through the normal NovaGL pipeline with zero special calls, exactly like
+ * on desktop. This API is only for the PICA-specific VOLUMETRIC gas unit
+ * (per-pixel density accumulation + LUT shading), an effect PC GL doesn't
+ * even have. It cannot be applied automatically: nothing in a GL stream
+ * says "this draw is smoke" (heuristics on blend state would catch glass,
+ * water and UI), so the app tags the smoke geometry — but the whole effect
+ * is just three calls now:
+ *
+ *   glBindFramebuffer(GL_FRAMEBUFFER, gas_fbo); glClear(COLOR);
+ *   novaGasBeginAccumulation();
+ *   ... draw smoke volumes with normal glDraw* ...
+ *   novaGasEndAccumulation();
+ *   glBindFramebuffer(GL_FRAMEBUFFER, 0);
+ *   novaGasComposite(gas_fbo_texture, 0);   // <- the entire shading pass
  *
  * REAL HARDWARE ONLY: no emulator implements the PICA gas unit (Citra
  * renders nothing for fog mode 7). Gas shading overrides GL_FOG while
@@ -681,7 +735,11 @@ void novaGasLightView(float min, float max, float attn);
 void novaGasLightDirection(float dotp);
 void novaGasLutInput(int use_light_factor);    /* 0 = density, 1 = light factor */
 void novaGasColorLut(const unsigned int rgb[9]); /* 9 packed 0x00BBGGRR stops */
-void novaGasShading(int enabled, int depth_density); /* fog unit -> GAS mode */
+void novaGasShading(int enabled, int depth_density); /* fog unit -> GAS mode (manual pass) */
+/* One-call shading pass: composite `density_tex` (the accumulation FBO's
+ * colour texture) over the CURRENT target as LUT-shaded smoke. Handles the
+ * hazard split, TEV, fog-unit mode, blending, quad and state restore. */
+int novaGasComposite(GLuint density_tex, int depth_density);
 
 void nova_fini(void);
 
@@ -724,6 +782,124 @@ void novaSetFrameBuffers(int count);
 /* Returns the active frame-buffer count (1/2/3) after init, or 0 if not yet
  * initialized (or if a fallback reduced it). */
 int novaGetFrameBuffers(void);
+
+/* ===[ Texture RAM saver ]===
+ * All texture storage lives in the 32-64MB linear heap; texture-heavy ports
+ * (streamed worlds decompressed to plain RGBA) exhaust it and then draw
+ * untextured white geometry. With min_dimension > 0, glTexImage2D stores any
+ * byte-source colour texture whose post-downscale width OR height reaches
+ * min_dimension in a 16-bit format instead of RGBA8, halving its footprint:
+ *   GL_RGBA / GL_BGRA + GL_UNSIGNED_BYTE  -> GPU_RGBA4
+ *   GL_RGB  / GL_BGR  + GL_UNSIGNED_BYTE  -> GPU_RGB565
+ * Textures created with pixels == NULL (render targets / FBO attachments),
+ * solid-colour-collapsed textures, cube maps, luminance/alpha formats and
+ * already-16-bit uploads are never touched. glTexSubImage2D converts into the
+ * demoted format transparently. Trade-off: 4 bits per channel (banding on
+ * smooth gradients) and no auto-mipmaps for demoted textures
+ * (C3D_TexGenerateMipmap only handles RGBA8). Call any time; affects textures
+ * (re)defined afterwards. 0 disables (default). */
+void novaSetTextureRamSaver(int min_dimension);
+
+/* Diagnostic texture-event log: writes one text line per texture upload
+ * (glTexImage2D / glTexSubImage2D / glCompressedTexImage2D / glCopyTex*),
+ * per min/mag filter change and per LOD-bias change to `path` (truncated on
+ * each call). Upload-time only — zero per-frame cost. NULL/"" disables and
+ * closes the file. Line count is capped internally. */
+void novaSetTextureLogPath(const char *path);
+
+/* Downscale any glTexImage2D upload whose width/height exceeds this value
+ * (aspect preserved). 0 restores the hardware limit (1024). On a 400x240
+ * output a 512 cap is visually lossless and cuts the linear-heap cost of
+ * 1024^2 streamed art by 4x. Applies to textures (re)defined afterwards. */
+void novaSetTextureMaxSize(int max_dimension);
+
+/* Shrink EVERY texture upload by this factor (2.0 = half width and height =
+ * quarter the memory). Meant for content authored for a bigger screen than
+ * the 3DS: art built for 800x480 shown on 400x240 loses nothing at 2.0.
+ * Small art is protected — nothing shrinks below 32 per axis and sources
+ * already <=32 are untouched; the novaSetTextureMaxSize cap still applies
+ * afterwards. UV mapping, glTexSubImage2D updates and NPOT handling follow
+ * automatically (the slot keeps its logical size). Values <= 1.0 disable.
+ * Applies to textures (re)defined afterwards. */
+void novaSetTexDownscale(float factor);
+
+/* Read-only observability counters: textures demoted by the RAM saver, and
+ * glTexImage2D storage allocations that failed even after emergency reclaim
+ * (each one is a texture the app believes exists but draws untextured). */
+extern int nova_stat_tex_demotions;
+extern int nova_stat_tex_oom;
+
+/* ========================================================================
+ * Memory management: modes, budget, LRU texture residency (src/mem.c)
+ * ========================================================================
+ * NovaGL already reacts to allocation FAILURE (emergency reclaim, pressure
+ * ladder, heap fallback). The memory-mode layer acts BEFORE failure:
+ *
+ *   NOVA_MEM_PERFORMANCE — never evicts, keeps every byte resident, biggest
+ *       rings/staging. Use when the game fits in RAM and you want zero
+ *       mid-game SD traffic.
+ *   NOVA_MEM_BALANCED    — (default) evicts cold disk-backed textures only
+ *       when the linear heap runs low. Behaviour is otherwise identical to
+ *       the historical NovaGL.
+ *   NOVA_MEM_RAM_SAVING  — for so_loader ports of Android games that simply
+ *       do not fit: aggressive LRU texture eviction against a byte budget,
+ *       cold textures are SPILLED to the SD .nsw cache and lazily reloaded
+ *       on their next use, texture RAM-saver (16-bit) and 512px cap default
+ *       on, smaller staging buffer, vertex rings shrink back after load
+ *       spikes. REQUIRES nova_texture_cache_set_directory() for the
+ *       spill/reload machinery — without a cache dir only already-disk-backed
+ *       textures can be evicted.
+ *
+ * Call novaSetMemoryMode any time (before or after init). Mode only seeds
+ * defaults (RAM saver / max size) for knobs still at their default value —
+ * explicit novaSetTexture* calls always win. */
+#define NOVA_MEM_PERFORMANCE 0
+#define NOVA_MEM_BALANCED    1
+#define NOVA_MEM_RAM_SAVING  2
+void novaSetMemoryMode(int mode);
+int  novaGetMemoryMode(void);
+
+/* Cap on resident texture bytes (linear + VRAM). 0 = automatic: unlimited in
+ * PERFORMANCE/BALANCED, ~18MB in RAM_SAVING. When the budget is exceeded the
+ * per-frame tick evicts least-recently-USED disk-backed textures (use = bound
+ * to a unit on a submitted draw) until back under. Evicted textures reload
+ * transparently from the .nsw cache the next time they are drawn. */
+void novaSetTextureBudget(unsigned int bytes);
+
+/* One-call trim for level changes / Android onTrimMemory forwarding.
+ *   aggressive=0: evict every disk-backed texture idle for >= 60 frames.
+ *   aggressive=1: additionally retire ALL in-flight GPU work and collect
+ *                 every deferred-free bucket (stalls — a partial present),
+ *                 then evict everything evictable regardless of age.
+ * Returns the approximate number of texture bytes released. */
+unsigned int novaMemReclaim(int aggressive);
+
+typedef struct NovaMemStats {
+    /* System pools */
+    unsigned int linear_free;        /* linearSpaceFree() */
+    unsigned int vram_free;          /* vramSpaceFree() */
+    unsigned int heap_free;          /* newlib heap: free bytes (best effort) */
+    /* Textures */
+    unsigned int tex_resident_bytes; /* linear + vram texture storage */
+    unsigned int tex_vram_bytes;     /* subset of the above living in VRAM */
+    unsigned int tex_resident_count;
+    unsigned int tex_evicted_count;  /* currently evicted (lazily reloadable) */
+    /* Buffers */
+    unsigned int vbo_linear_bytes;
+    unsigned int vbo_heap_bytes;
+    unsigned int vbo_count;
+    unsigned int ring_bytes;         /* vertex+index rings, all frame slots */
+    unsigned int staging_bytes;      /* persistent texture staging buffer */
+    /* Lifetime counters */
+    unsigned int evictions;          /* textures evicted (total) */
+    unsigned int restores;           /* lazy reloads from .nsw (total) */
+    unsigned int restore_fails;      /* reload attempts that failed (total) */
+    unsigned int spills;             /* cold textures written to SD for eviction */
+    /* Config echo */
+    int mode;
+    unsigned int tex_budget;         /* effective budget (0 = unlimited) */
+} NovaMemStats;
+void novaGetMemStats(NovaMemStats *out);
 
 int novaGetEyeCount(void);
 
@@ -1121,6 +1297,29 @@ void glNormal3sv(const GLshort *v);
 void glGetFloatv(GLenum pname, GLfloat *params);
 
 void glGetIntegerv(GLenum pname, GLint *params);
+
+/* ---- entry points added by the DMP-reference audit (2026-07-25) ---- */
+void glGetBooleanv(GLenum pname, GLboolean *params);
+void glPointSize(GLfloat size);
+void glPointSizex(GLfixed size);
+GLboolean glIsRenderbuffer(GLuint renderbuffer);
+void glGetRenderbufferParameteriv(GLenum target, GLenum pname, GLint *params);
+void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLenum pname, GLint *params);
+void glGetTexLevelParameteriv(GLenum target, GLint level, GLenum pname, GLint *params);
+void glGetTexLevelParameterfv(GLenum target, GLint level, GLenum pname, GLfloat *params);
+GLboolean glIsVertexArray(GLuint array);
+void glVertexAttrib1f(GLuint index, GLfloat v0);
+void glVertexAttrib2f(GLuint index, GLfloat v0, GLfloat v1);
+void glVertexAttrib3f(GLuint index, GLfloat v0, GLfloat v1, GLfloat v2);
+void glVertexAttrib4f(GLuint index, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3);
+void glVertexAttrib1fv(GLuint index, const GLfloat *v);
+void glVertexAttrib2fv(GLuint index, const GLfloat *v);
+void glVertexAttrib3fv(GLuint index, const GLfloat *v);
+void glVertexAttrib4fv(GLuint index, const GLfloat *v);
+void glGetVertexAttribiv(GLuint index, GLenum pname, GLint *params);
+void glGetVertexAttribfv(GLuint index, GLenum pname, GLfloat *params);
+void glGetVertexAttribPointerv(GLuint index, GLenum pname, GLvoid **pointer);
+
 
 const GLubyte *glGetString(GLenum name);
 

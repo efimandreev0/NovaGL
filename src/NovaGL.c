@@ -20,6 +20,7 @@
 #include "NovaGL_shader_shbin.h"
 #include "NovaGL_shader_basic_shbin.h"
 #include "NovaGL_shader_texmtx_shbin.h"
+#include "NovaGL_shader_cube_shbin.h"
 #include "NovaGL_shader_clipspace_shbin.h"
 #include "NovaGL_shader_lighting_shbin.h"
 
@@ -106,6 +107,20 @@ void nova_init() {
 
 void nova_init_ex(int cmd_buf_size, int client_array_buf_size, int index_buf_size, int tex_staging_size) {
     memset(&g, 0, sizeof(g));
+
+    /* The memset above wiped any texture-knob seeds a pre-init
+     * novaSetMemoryMode planted in g — put them back. */
+    nova_mem_reapply_mode();
+
+    /* RAM_SAVING (set via novaSetMemoryMode BEFORE init): seed the rings at
+     * half size. They grow adaptively on the first heavy frame anyway, so the
+     * only cost is one growth cycle — and small ports keep the savings. */
+    if (nova_mem_mode() == NOVA_MEM_RAM_SAVING) {
+        client_array_buf_size /= 2;
+        index_buf_size /= 2;
+        if (client_array_buf_size < 256 * 1024) client_array_buf_size = 256 * 1024;
+        if (index_buf_size < 64 * 1024) index_buf_size = 64 * 1024;
+    }
 
     //if (client_array_buf_size < 8 * 1024 * 1024) {
     //    client_array_buf_size = 8 * 1024 * 1024;
@@ -248,9 +263,13 @@ void nova_init_ex(int cmd_buf_size, int client_array_buf_size, int index_buf_siz
            g.app_pot_w, g.app_pot_h, g.app_logical_w, g.app_logical_h);
 #endif
 
-    g.render_target_bot = C3D_RenderTargetCreate(NOVA_SCREEN_BOTTOM_W, NOVA_SCREEN_BOTTOM_H,
-                                                 GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
-    C3D_RenderTargetSetOutput(g.render_target_bot, GFX_BOTTOM, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+    /* Bottom-screen target is created LAZILY on the first
+     * nova_set_render_target(2) — mirrors the right-eye pattern above.
+     * Eagerly it cost ~600KB of permanent VRAM (300KB RGBA8 + 300KB D24S8 at
+     * 240x320) that apps which never draw to the bottom screen (OpenMW runs
+     * a libctru console there, bypassing citro3d entirely) paid for nothing —
+     * VRAM the texture cache's VRAM-first placement badly wants. */
+    g.render_target_bot = NULL;
 
     g.shader_dvlb = DVLB_ParseFile((u32 *) NovaGL_shader_shbin, NovaGL_shader_shbin_size);
 
@@ -277,6 +296,13 @@ void nova_init_ex(int cmd_buf_size, int client_array_buf_size, int index_buf_siz
         shaderProgramSetVsh(&g.shader_texmtx_program, &g.shader_texmtx_dvlb->DVLE[0]);
         g.uLoc_mvp_texmtx    = shaderInstanceGetUniformLocation(g.shader_texmtx_program.vertexShader, "mvp");
         g.uLoc_texmtx_texmtx = shaderInstanceGetUniformLocation(g.shader_texmtx_program.vertexShader, "texmtx");
+    }
+
+    g.shader_cube_dvlb = DVLB_ParseFile((u32 *) NovaGL_shader_cube_shbin, NovaGL_shader_cube_shbin_size);
+    if (g.shader_cube_dvlb) {
+        shaderProgramInit(&g.shader_cube_program);
+        shaderProgramSetVsh(&g.shader_cube_program, &g.shader_cube_dvlb->DVLE[0]);
+        g.uLoc_mvp_cube = shaderInstanceGetUniformLocation(g.shader_cube_program.vertexShader, "mvp");
     }
 
     g.shader_clipspace_dvlb = DVLB_ParseFile((u32 *) NovaGL_shader_clipspace_shbin, NovaGL_shader_clipspace_shbin_size);
@@ -308,6 +334,7 @@ void nova_init_ex(int cmd_buf_size, int client_array_buf_size, int index_buf_siz
     g.clipspace_mode_enabled = 0;
     g.tex_mtx_is_identity = 1; /* tex stack starts identity */
     for (int i = 0; i < NOVA_MATRIX_STACK; i++) g.tex_mtx_identity_stack[i] = 1;
+    g.npot_su0 = g.npot_sv0 = 1.0f; /* no NPOT compensation baked yet */
 
     AttrInfo_Init(&g.attr_info);
     AttrInfo_AddLoader(&g.attr_info, 0, GPU_FLOAT, 3);
@@ -317,6 +344,8 @@ void nova_init_ex(int cmd_buf_size, int client_array_buf_size, int index_buf_siz
 
     g.depth_near = 0.0f;
     g.depth_far = 1.0f;
+    g.line_width = 1.0f;   /* GL default; used by the CPU line expander */
+    g.point_size = 1.0f;   /* GL default; used by the CPU point expander */
     g.polygon_offset_fill_enabled = 0;
     apply_depth_map();
 
@@ -355,25 +384,11 @@ void nova_init_ex(int cmd_buf_size, int client_array_buf_size, int index_buf_siz
     g.client_array_buf = g.client_array_buf_slots[0];
     g.index_buf = g.index_buf_slots[0];
 
-    /* Bump from 16384 -> max possible under 16-bit index range. With 4 verts
-     * per quad and uint16 indices, the highest packed base is 65532 ⇒ 16383
-     * quads is the per-batch hard limit if we want indices fit in u16. Keep
-     * at 16384 (192KB static buffer); going higher would force 32-bit indices
-     * which C3D_DrawElements can take but it doubles the index bandwidth. */
-    g.static_quad_count = 16384;
-    g.static_quad_indices = (uint16_t *) linearAlloc(g.static_quad_count * 6 * sizeof(uint16_t));
-    if (g.static_quad_indices) {
-        for (int q = 0; q < g.static_quad_count; q++) {
-            uint16_t base = q * 4;
-            g.static_quad_indices[q * 6 + 0] = base + 0;
-            g.static_quad_indices[q * 6 + 1] = base + 1;
-            g.static_quad_indices[q * 6 + 2] = base + 2;
-            g.static_quad_indices[q * 6 + 3] = base + 0;
-            g.static_quad_indices[q * 6 + 4] = base + 2;
-            g.static_quad_indices[q * 6 + 5] = base + 3;
-        }
-        GSPGPU_FlushDataCache(g.static_quad_indices, g.static_quad_count * 6 * sizeof(uint16_t));
-    }
+    /* Quad index buffer (16384 quads = 192KB linear) is built LAZILY on the
+     * first emulated-quad draw (nova_ensure_quad_indices, utils.c) — GLES-only
+     * ports never draw GL_QUADS and used to pay the 192KB for nothing. */
+    g.static_quad_count = 0;
+    g.static_quad_indices = NULL;
 
     for (int i = 0; i < 3; i++) {
         g.tex_env_combine_rgb[i] = GL_MODULATE;
@@ -497,6 +512,10 @@ void nova_init_ex(int cmd_buf_size, int client_array_buf_size, int index_buf_siz
     g.mat_specular[0] = g.mat_specular[1] = g.mat_specular[2] = 0.0f; g.mat_specular[3] = 1.0f;
     g.mat_emission[0] = g.mat_emission[1] = g.mat_emission[2] = 0.0f; g.mat_emission[3] = 1.0f;
     g.mat_shininess = 0.0f;
+    /* GL_COLOR_MATERIAL defaults (disabled, FRONT_AND_BACK / AMBIENT_AND_DIFFUSE). */
+    g.color_material_enabled = 0;
+    g.color_material_face = GL_FRONT_AND_BACK;
+    g.color_material_mode = GL_AMBIENT_AND_DIFFUSE;
     /* GL light defaults: all ambient black, dir (0,0,1,0), spot off, atten
      * (1,0,0). diffuse/specular white only on LIGHT0, black on the rest. */
     for (int li = 0; li < NOVA_MAX_LIGHTS; li++) {
@@ -575,6 +594,8 @@ void nova_init_ex(int cmd_buf_size, int client_array_buf_size, int index_buf_siz
     g.initialized = 1;
 
     C3D_FrameBegin(g.c3d_frame_flag);
+
+    g.in_frame = 1;
     g.client_array_buf_offset = 0;
     g.index_buf_offset = 0;
 
@@ -842,6 +863,8 @@ void novaSwapBuffers(void) {
     if (g.app_target) nova_present_app(g.render_target_top);
 
     C3D_FrameEnd(0);
+
+    g.in_frame = 0;
     /* VBlank pacing quantizes the frame rate to 60/N: a 45ms frame stalls
      * until the 4th impulse and reads as a hard 15 FPS. Engines that pace
      * themselves (OpenMW advances simulation by measured dt) disable this
@@ -860,12 +883,19 @@ void novaSwapBuffers(void) {
     /* No wait tag here: this is the HEALTHY once-per-frame swap wait — under
      * a rolling per-frame tag budget it floods the log and drowns the rare
      * wait sites the tags exist to expose. */
-    C3D_FrameBegin(g.c3d_frame_flag);   /* SYNCDRAW (K==1) waits; async (K>1) doesn't */
+    C3D_FrameBegin(g.c3d_frame_flag);
+    g.in_frame = 1;   /* SYNCDRAW (K==1) waits; async (K>1) doesn't */
 
     nova_tex_gc_collect();              /* free this slot's orphaned textures   */
     nova_ring_gc_collect();             /* free ring buffers orphaned by growth */
     nova_vbo_gc_collect();              /* free VBO storage orphaned by delete/respec */
     nova_tex_staging_tick();            /* shrink idle texture staging buffer   */
+    nova_texcache_retry_tick();         /* re-attempt pressure-failed .nsw loads */
+    nova_mem_tick();                    /* memory-mode policy: LRU evict / spill /
+                                         * ring shrink. MUST run after the GCs
+                                         * (freed bytes visible) and BEFORE the
+                                         * ring repoint below (a shrunk slot
+                                         * buffer must be picked up). */
 
     /* Point the active rings at this slot's buffers and reset their offsets —
      * the GPU is done with whatever was here K frames ago. Capacities are
@@ -905,6 +935,7 @@ void nova_fini(void) {
     // кадр и ждём GPU.
     nova_wait_tag("[W] swap-end>");
     C3D_FrameEnd(0);
+    g.in_frame = 0;
     nova_wait_tag("[W] swap-p3d>");
     gspWaitForP3D();
     nova_wait_tag("[W] swap-p3d<");
@@ -936,6 +967,10 @@ void nova_fini(void) {
             else linearFree(g.vbos[i].data);
         }
     }
+    free(g.vbos);
+    g.vbos = NULL;
+    g.vbo_capacity = 0;
+    g.vbo_next_hint = 1;
 
     if (g.static_quad_indices) {
         linearFree(g.static_quad_indices);
@@ -960,6 +995,10 @@ void nova_fini(void) {
         shaderProgramFree(&g.shader_texmtx_program);
         DVLB_Free(g.shader_texmtx_dvlb);
     }
+    if (g.shader_cube_dvlb) {
+        shaderProgramFree(&g.shader_cube_program);
+        DVLB_Free(g.shader_cube_dvlb);
+    }
     if (g.shader_clipspace_dvlb) {
         shaderProgramFree(&g.shader_clipspace_program);
         DVLB_Free(g.shader_clipspace_dvlb);
@@ -977,7 +1016,7 @@ void nova_fini(void) {
     }
     C3D_RenderTargetDelete(g.render_target_top);
     if (g.render_target_top_right) C3D_RenderTargetDelete(g.render_target_top_right);
-    C3D_RenderTargetDelete(g.render_target_bot);
+    if (g.render_target_bot) C3D_RenderTargetDelete(g.render_target_bot);
     C3D_Fini();
     g.initialized = 0;
 }
@@ -1004,6 +1043,19 @@ void nova_set_render_target(int target_mode) {
         C3D_FrameDrawOn(g.render_target_top_right);
         g.current_target = g.render_target_top_right;
     } else if (target_mode == 2) {
+        /* Lazy-init bottom target on first use — see comment in nova_init_ex. */
+        if (!g.render_target_bot) {
+            g.render_target_bot = C3D_RenderTargetCreate(NOVA_SCREEN_BOTTOM_W, NOVA_SCREEN_BOTTOM_H,
+                                                         GPU_RB_RGBA8, GPU_RB_DEPTH24_STENCIL8);
+            if (g.render_target_bot) {
+                C3D_RenderTargetSetOutput(g.render_target_bot, GFX_BOTTOM, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
+            } else {
+                /* Allocation failed — keep drawing to the main screen. */
+                C3D_FrameDrawOn(g.app_target ? g.app_target : g.render_target_top);
+                g.current_target = g.app_target ? g.app_target : g.render_target_top;
+                return;
+            }
+        }
         C3D_FrameDrawOn(g.render_target_bot);
         g.current_target = g.render_target_bot;
     } else {
@@ -1018,6 +1070,13 @@ void nova_set_render_target(int target_mode) {
             g.current_target = g.render_target_top;
         }
     }
+    /* A top<->bottom switch changes the logical width every screen-space
+     * transform mirrors around (400 vs 320): a scissor/viewport computed
+     * against the OTHER screen would land 80px off along the native axis.
+     * Re-emit the viewport for the new target now and force the scissor
+     * through apply_gpu_state before the next draw. */
+    nova_reapply_viewport();
+    g.state_dirty_bits |= NOVA_DIRTY_SCISSOR;
 }
 
 static int primitive_vertex_count(GLenum mode) {
@@ -1229,6 +1288,252 @@ static inline int nova_basic_near_clip(GLenum mode, GPU_Primitive_t prim, const 
 #endif
 
 /* -------------------------------------------------------------------------
+ * CPU line rasterization (GL_LINES / GL_LINE_STRIP / GL_LINE_LOOP)
+ * -------------------------------------------------------------------------
+ * PICA200 has no line primitive whatsoever — the DMP CTR driver answers every
+ * non-triangle mode with GL_INVALID_ENUM (arrayprocessor.c). NovaGL used to
+ * hand line modes straight to the triangle rasterizer, which does not draw
+ * "approximate lines": it reinterprets consecutive vertex pairs as triangle
+ * corners, so a line list comes out as unrelated filled triangles.
+ *
+ * So expand each segment into a screen-space quad, glLineWidth pixels wide.
+ * Input is the interleaved [pos|uv|col] buffer nova_draw_internal already
+ * staged, in MODEL space; we replay the active shader's MVP on the CPU,
+ * near-clip the segment, offset both ends along the segment normal by an
+ * amount scaled so it lands exactly N pixels wide AFTER the perspective
+ * divide, and draw through the clip-space passthrough shader.
+ *
+ * Known limitation: that shader carries no vertex fog, so GL_LINEAR fog does
+ * not tint lines (per-pixel GL_EXP/GL_EXP2 fog is a fragment-unit LUT and is
+ * unaffected). Lines are HUD / wireframe / debug geometry in practice.
+ * GL_POINTS is still unhandled — it has the same problem and would want a
+ * glPointSize this profile doesn't track. */
+typedef struct { float x, y, z, w, u, v; uint8_t r, g, b, a; } NovaLineV; /* 28 B */
+
+static inline int nova_mode_is_line(GLenum m) {
+    return m == GL_LINES || m == GL_LINE_STRIP || m == GL_LINE_LOOP;
+}
+
+/* Modes with no PICA primitive at all, expanded into triangles on the CPU. */
+static inline int nova_mode_is_cpu_expanded(GLenum m) {
+    return nova_mode_is_line(m) || m == GL_POINTS;
+}
+
+static inline NovaLineV nova_linev_lerp(const NovaLineV *a, const NovaLineV *b, float t) {
+    NovaLineV o;
+    o.x = a->x + t * (b->x - a->x); o.y = a->y + t * (b->y - a->y);
+    o.z = a->z + t * (b->z - a->z); o.w = a->w + t * (b->w - a->w);
+    o.u = a->u + t * (b->u - a->u); o.v = a->v + t * (b->v - a->v);
+    o.r = (uint8_t) (a->r + t * ((float) b->r - a->r));
+    o.g = (uint8_t) (a->g + t * ((float) b->g - a->g));
+    o.b = (uint8_t) (a->b + t * ((float) b->b - a->b));
+    o.a = (uint8_t) (a->a + t * ((float) b->a - a->a));
+    return o;
+}
+
+/* Fetch vertex `idx` from the staged interleave and transform it by `mvp`. */
+static void nova_line_fetch(const uint8_t *flat, int stride, int pos_elements,
+                            int idx, const C3D_Mtx *mvp, NovaLineV *o) {
+    const uint8_t *p = flat + (size_t) idx * (size_t) stride;
+    const int pos_bytes = pos_elements * 4;
+    float px, py, pz, pw = 1.0f;
+    memcpy(&px, p + 0, 4);
+    memcpy(&py, p + 4, 4);
+    memcpy(&pz, p + 8, 4);
+    if (pos_elements == 4) memcpy(&pw, p + 12, 4);
+    memcpy(&o->u, p + pos_bytes, 4);
+    memcpy(&o->v, p + pos_bytes + 4, 4);
+    o->r = p[pos_bytes + 8];  o->g = p[pos_bytes + 9];
+    o->b = p[pos_bytes + 10]; o->a = p[pos_bytes + 11];
+    o->x = mvp->r[0].x * px + mvp->r[0].y * py + mvp->r[0].z * pz + mvp->r[0].w * pw;
+    o->y = mvp->r[1].x * px + mvp->r[1].y * py + mvp->r[1].z * pz + mvp->r[1].w * pw;
+    o->z = mvp->r[2].x * px + mvp->r[2].y * py + mvp->r[2].z * pz + mvp->r[2].w * pw;
+    o->w = mvp->r[3].x * px + mvp->r[3].y * py + mvp->r[3].z * pz + mvp->r[3].w * pw;
+}
+
+/* Returns 1 when it has taken responsibility for the draw (drawn or knowingly
+ * dropped), 0 to fall through to the legacy triangle path. */
+static int nova_draw_lines_expanded(GLenum mode, const uint8_t *flat, int count,
+                                    int stride, int pos_elements) {
+    if (!nova_mode_is_line(mode)) return 0;
+    if (!g.shader_clipspace_dvlb) return 0; /* no passthrough shader available */
+    if (count < 2) return 1;
+
+    int seg_count;
+    if (mode == GL_LINES)            seg_count = count / 2;
+    else if (mode == GL_LINE_STRIP)  seg_count = count - 1;
+    else                             seg_count = count;   /* GL_LINE_LOOP closes */
+    if (seg_count <= 0) return 1;
+
+    /* Clip-space transform the bound shader would have applied. In clip-space
+     * mode the caller's vertices are PRE-tilt, and the passthrough shader
+     * multiplies them by `projection` — so the full transform is final_proj,
+     * not identity. Getting this wrong applies the projection twice. */
+    C3D_Mtx mvp;
+    if (g.active_shader == NOVA_SHADER_CLIPSPACE)
+        mvp = g.final_proj_cached;
+    else
+        Mtx_Multiply(&mvp, &g.final_proj_cached, &g.mv_stack[g.mv_sp]);
+
+    int out_bytes = seg_count * 6 * (int) sizeof(NovaLineV);
+    if (out_bytes > g.client_array_buf_size) return 0;
+    NovaLineV *out = (NovaLineV *) linear_alloc_ring(g.client_array_buf,
+                                                     &g.client_array_buf_offset,
+                                                     out_bytes, g.client_array_buf_size);
+    if (!out) return 1; /* ring exhausted — drop rather than scribble */
+
+    /* NDC -> pixels. The screen path is drawn sideways (tilt matrix), so NDC x
+     * runs along the native 240-wide axis and NDC y along the 400-tall one; the
+     * viewport extents swap with it. FBOs are landscape and pass through. */
+    float px_w = (g.bound_fbo == 0) ? (float) g.vp_h : (float) g.vp_w;
+    float px_h = (g.bound_fbo == 0) ? (float) g.vp_w : (float) g.vp_h;
+    if (px_w < 1.0f) px_w = 1.0f;
+    if (px_h < 1.0f) px_h = 1.0f;
+    const float half = (g.line_width > 0.0f ? g.line_width : 1.0f) * 0.5f;
+
+    int out_count = 0;
+    for (int s = 0; s < seg_count; s++) {
+        int i0, i1;
+        if (mode == GL_LINES)           { i0 = s * 2; i1 = s * 2 + 1; }
+        else if (mode == GL_LINE_STRIP) { i0 = s;     i1 = s + 1; }
+        else                            { i0 = s;     i1 = (s + 1) % count; }
+
+        NovaLineV a, b;
+        nova_line_fetch(flat, stride, pos_elements, i0, &mvp, &a);
+        nova_line_fetch(flat, stride, pos_elements, i1, &mvp, &b);
+
+        /* Near-plane clip in clip space (PICA's near is z + w == 0). */
+        float da = a.z + a.w, db = b.z + b.w;
+        if (da < 0.0f && db < 0.0f) continue;
+        if (da < 0.0f)      a = nova_linev_lerp(&a, &b, da / (da - db));
+        else if (db < 0.0f) b = nova_linev_lerp(&b, &a, db / (db - da));
+
+        if (a.w <= 1e-6f || b.w <= 1e-6f) continue;
+        float ax = a.x / a.w, ay = a.y / a.w;
+        float bx = b.x / b.w, by = b.y / b.w;
+        /* Segment direction in PIXELS — the aspect correction that makes the
+         * quad the same thickness horizontally and vertically. */
+        float dx = (bx - ax) * px_w * 0.5f;
+        float dy = (by - ay) * px_h * 0.5f;
+        float len = sqrtf(dx * dx + dy * dy);
+        if (len < 1e-6f) continue; /* zero-length segment covers no pixels */
+        float nx = -dy / len, ny = dx / len;      /* unit normal, pixel space */
+        float ox = nx * half * (2.0f / px_w);     /* back to NDC */
+        float oy = ny * half * (2.0f / px_h);
+
+        /* Scale by w so the offset survives the perspective divide unchanged. */
+        NovaLineV a0 = a, a1 = a, b0 = b, b1 = b;
+        a0.x += ox * a.w; a0.y += oy * a.w;
+        a1.x -= ox * a.w; a1.y -= oy * a.w;
+        b0.x += ox * b.w; b0.y += oy * b.w;
+        b1.x -= ox * b.w; b1.y -= oy * b.w;
+
+        out[out_count++] = a0; out[out_count++] = a1; out[out_count++] = b1;
+        out[out_count++] = a0; out[out_count++] = b1; out[out_count++] = b0;
+    }
+
+    if (out_count == 0) return 1; /* everything clipped away */
+
+    GSPGPU_FlushDataCache(out, (u32) (out_count * (int) sizeof(NovaLineV)));
+
+    /* A quad built in screen space has no meaningful winding, so face culling
+     * would discard an arbitrary half of the segments. Turn it off for this
+     * draw; the dirty bit restores the app's mode on the next one. */
+    C3D_CullFace(GPU_CULL_NONE);
+    g.state_dirty_bits |= NOVA_DIRTY_CULLING;
+
+    /* Vertices are already fully transformed -> passthrough with identity. */
+    C3D_BindProgram(&g.shader_clipspace_program);
+    if (g.uLoc_projection_clipspace >= 0) {
+        C3D_Mtx id;
+        Mtx_Identity(&id);
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g.uLoc_projection_clipspace, &id);
+    }
+    /* We bound a program and clobbered its projection uniform behind the
+     * selector's back — force a full re-evaluate + re-upload on the next draw. */
+    g.active_shader = -1;
+    g.matrices_dirty = 1;
+    g.proj_dirty = g.mv_dirty = g.tex_mtx_dirty = 1;
+
+    nova_setup_attr_info(4);
+    nova_setup_buf_info(out, (int) sizeof(NovaLineV));
+    C3D_DrawArrays(GPU_TRIANGLES, 0, out_count);
+    return 1;
+}
+
+/* GL_POINTS — same treatment as lines: PICA has no point primitive, and feeding
+ * point data to the triangle rasterizer groups unrelated vertices into
+ * triangles. Each vertex becomes an axis-aligned screen-space quad of
+ * glPointSize pixels. Shares the transform/clip/emit machinery above. */
+static int nova_draw_points_expanded(const uint8_t *flat, int count,
+                                     int stride, int pos_elements) {
+    if (!g.shader_clipspace_dvlb) return 0;
+    if (count < 1) return 1;
+
+    C3D_Mtx mvp;
+    if (g.active_shader == NOVA_SHADER_CLIPSPACE)
+        mvp = g.final_proj_cached;
+    else
+        Mtx_Multiply(&mvp, &g.final_proj_cached, &g.mv_stack[g.mv_sp]);
+
+    int out_bytes = count * 6 * (int) sizeof(NovaLineV);
+    if (out_bytes > g.client_array_buf_size) return 0;
+    NovaLineV *out = (NovaLineV *) linear_alloc_ring(g.client_array_buf,
+                                                     &g.client_array_buf_offset,
+                                                     out_bytes, g.client_array_buf_size);
+    if (!out) return 1;
+
+    float px_w = (g.bound_fbo == 0) ? (float) g.vp_h : (float) g.vp_w;
+    float px_h = (g.bound_fbo == 0) ? (float) g.vp_w : (float) g.vp_h;
+    if (px_w < 1.0f) px_w = 1.0f;
+    if (px_h < 1.0f) px_h = 1.0f;
+    const float half = (g.point_size > 0.0f ? g.point_size : 1.0f) * 0.5f;
+
+    int out_count = 0;
+    for (int i = 0; i < count; i++) {
+        NovaLineV v;
+        nova_line_fetch(flat, stride, pos_elements, i, &mvp, &v);
+        /* A point is a single vertex: it cannot be clipped INTO view, so one
+         * behind the near plane is simply dropped. */
+        if (v.z + v.w < 0.0f) continue;
+        if (v.w <= 1e-6f) continue;
+
+        float ox = half * (2.0f / px_w) * v.w;   /* pre-scaled by w so it */
+        float oy = half * (2.0f / px_h) * v.w;   /* survives the divide   */
+
+        NovaLineV a = v, b = v, c = v, d = v;
+        a.x -= ox; a.y -= oy;
+        b.x += ox; b.y -= oy;
+        c.x += ox; c.y += oy;
+        d.x -= ox; d.y += oy;
+
+        out[out_count++] = a; out[out_count++] = b; out[out_count++] = c;
+        out[out_count++] = a; out[out_count++] = c; out[out_count++] = d;
+    }
+
+    if (out_count == 0) return 1;
+
+    GSPGPU_FlushDataCache(out, (u32) (out_count * (int) sizeof(NovaLineV)));
+    C3D_CullFace(GPU_CULL_NONE);      /* screen-space quad has no winding */
+    g.state_dirty_bits |= NOVA_DIRTY_CULLING;
+
+    C3D_BindProgram(&g.shader_clipspace_program);
+    if (g.uLoc_projection_clipspace >= 0) {
+        C3D_Mtx id;
+        Mtx_Identity(&id);
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g.uLoc_projection_clipspace, &id);
+    }
+    g.active_shader = -1;
+    g.matrices_dirty = 1;
+    g.proj_dirty = g.mv_dirty = g.tex_mtx_dirty = 1;
+
+    nova_setup_attr_info(4);
+    nova_setup_buf_info(out, (int) sizeof(NovaLineV));
+    C3D_DrawArrays(GPU_TRIANGLES, 0, out_count);
+    return 1;
+}
+
+/* -------------------------------------------------------------------------
  * Zero-copy multistream draw.
  *
  * PICA200 reads up to 12 independent vertex streams, each with its own base
@@ -1388,6 +1693,12 @@ void nova_draw_internal(GLenum mode, GLint first, GLsizei count, int is_elements
      * commit any pending clipspace batch first so draw order is preserved.
      * No-op for pure-clipspace (PD) and pure-generic (other ports) callers. */
     nova_batch_flush();
+    /* Drawing into an incomplete framebuffer is GL_INVALID_FRAMEBUFFER_OPERATION
+     * and must NOT render — see nova_draw_target_complete(). */
+    if (!nova_draw_target_complete()) {
+        gl_set_error(GL_INVALID_FRAMEBUFFER_OPERATION);
+        return;
+    }
     /* Spec validation order matters: GL_INVALID_ENUM for bad mode/type,
      * GL_INVALID_VALUE for negative count/first — all before any drawing.
      * Compiled out under NOVAGL_NO_DEBUG: the enum/value checks become pure
@@ -1453,7 +1764,15 @@ void nova_draw_internal(GLenum mode, GLint first, GLsizei count, int is_elements
     GPU_Primitive_t prim = gl_to_gpu_primitive(mode);
     if (mode == GL_LINES || mode == GL_LINE_STRIP) prim = GPU_TRIANGLES;
 
-    if (!is_elements && !g.lighting_active &&
+    /* A cube-map draw needs the 3-component texcoord layout, which none of the
+     * zero-copy fast paths below can express (they all assume the 24-byte
+     * [pos3|uv2|col4] interleave, and the multistream resolver pins texcoord to
+     * exactly 2 components). Route cube draws to the staged path. */
+    const int cube_draw_mode = (g.active_shader == NOVA_SHADER_CUBE);
+
+    /* Line modes must reach the CPU expander below (nova_draw_lines_expanded);
+     * the zero-copy fast path would hand them to the triangle rasterizer. */
+    if (!is_elements && !g.lighting_active && !nova_mode_is_cpu_expanded(mode) && !cube_draw_mode &&
         g.va_vertex.enabled && g.va_vertex.vbo_id > 0 &&
         g.va_vertex.vbo_id < NOVA_MAX_VBOS && g.vbos[g.va_vertex.vbo_id].allocated &&
         vbo_gpu_readable(&g.vbos[g.va_vertex.vbo_id]) && /* heap-backed VBO -> CPU-gather path */
@@ -1500,6 +1819,7 @@ void nova_draw_internal(GLenum mode, GLint first, GLsizei count, int is_elements
             GLuint ctex = g.fbos[g.bound_fbo].color_tex_id;
             if (ctex > 0 && ctex < NOVA_MAX_TEXTURES) {
                 g.textures[ctex].written_pending_split = 1;
+                g.textures[ctex].disk_src = NOVA_TEX_DISK_NONE; /* GPU write diverges from disk copy */
             }
         }
 
@@ -1507,7 +1827,7 @@ void nova_draw_internal(GLenum mode, GLint first, GLsizei count, int is_elements
         return;
     }
 
-    if (is_elements && !g.lighting_active &&
+    if (is_elements && !g.lighting_active && !cube_draw_mode &&
         (type == GL_UNSIGNED_SHORT || type == GL_UNSIGNED_BYTE) &&
         (mode == GL_TRIANGLES || mode == GL_TRIANGLE_STRIP || mode == GL_TRIANGLE_FAN) &&
         g.shade_model != GL_FLAT &&
@@ -1559,7 +1879,8 @@ void nova_draw_internal(GLenum mode, GLint first, GLsizei count, int is_elements
         }
     }
 
-    if (try_draw_multistream(mode, prim, first, count, is_elements, type, idx_src)) {
+    if (!cube_draw_mode &&
+        try_draw_multistream(mode, prim, first, count, is_elements, type, idx_src)) {
         cleanup_vbo_stream();
         return;
     }
@@ -1605,13 +1926,18 @@ void nova_draw_internal(GLenum mode, GLint first, GLsizei count, int is_elements
     // the right place.
     int pos_elements = (g.active_shader == NOVA_SHADER_CLIPSPACE && g.va_vertex.size == 4) ? 4 : 3;
     int pos_bytes = pos_elements * 4;
+    /* Cube draws carry a THREE-component texture coordinate (s, t, r) — the
+     * cube shader routes r through texcoord0w. Everything else stays 2. */
+    int cube_draw = cube_draw_mode;
+    int uv_bytes = cube_draw ? 12 : 8;
+    int uv_comps = cube_draw ? 3 : 2;
     /* Lit draws append a 3-float normal (attr3) after the colour, matching the
      * lighting shader's loader (nova_setup_attr_info_lit). */
     int lit = g.lighting_active;
     int normal_bytes = lit ? 12 : 0;
-    int internal_stride = pos_bytes + 12 + normal_bytes;
-    int col_offset = pos_bytes + 8;
-    int normal_offset = pos_bytes + 12;
+    int internal_stride = pos_bytes + uv_bytes + 4 + normal_bytes;
+    int col_offset = pos_bytes + uv_bytes;
+    int normal_offset = col_offset + 4;
 
     int req_size = count * internal_stride;
     if (req_size > g.client_array_buf_size) {
@@ -1702,13 +2028,15 @@ void nova_draw_internal(GLenum mode, GLint first, GLsizei count, int is_elements
                 vbo_decode_packed_ptc_vertex(t_slot, src_index, packed_vertex);
                 packed_vertex_slot = t_slot;
             }
+            /* Packed PTC only ever stores 2 UV components. */
             memcpy(dst + pos_bytes, packed_vertex + 12, 8);
+            if (uv_bytes > 8) memset(dst + pos_bytes + 8, 0, uv_bytes - 8);
         } else if (g.va_texcoord.enabled && src_t && NOVA_PTR_OK(src_t)) {
-            float tc[2] = {0.0f, 0.0f};
-            read_vertex_attrib_float(tc, src_t + src_index * t_str, g.va_texcoord.size > 2 ? 2 : g.va_texcoord.size,
-                                     g.va_texcoord.type);
-            memcpy(dst + pos_bytes, tc, 8);
-        } else memset(dst + pos_bytes, 0, 8);
+            float tc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            int want = g.va_texcoord.size > uv_comps ? uv_comps : g.va_texcoord.size;
+            read_vertex_attrib_float(tc, src_t + src_index * t_str, want, g.va_texcoord.type);
+            memcpy(dst + pos_bytes, tc, uv_bytes);
+        } else memset(dst + pos_bytes, 0, uv_bytes);
 
         // Color
         if (g.va_color.enabled && c_slot && vbo_is_packed_ptc(c_slot)) {
@@ -1807,6 +2135,21 @@ void nova_draw_internal(GLenum mode, GLint first, GLsizei count, int is_elements
     }
 
     GSPGPU_FlushDataCache(dst_start, req_size);
+    /* Line primitives: expand every segment into a screen-space quad rather
+     * than feeding the triangle rasterizer pairs of unrelated vertices. Checked
+     * ahead of the lit/unlit split — the expander reads pos/uv/colour at fixed
+     * offsets, so the wider lit stride is fine, and the passthrough shader it
+     * draws through wouldn't light the result anyway. */
+    if (nova_mode_is_line(mode) &&
+        nova_draw_lines_expanded(mode, dst_start, count, internal_stride, pos_elements)) {
+        cleanup_vbo_stream();
+        return;
+    }
+    if (mode == GL_POINTS &&
+        nova_draw_points_expanded(dst_start, count, internal_stride, pos_elements)) {
+        cleanup_vbo_stream();
+        return;
+    }
     if (lit) {
         /* 4-attribute layout (pos, texcoord, color, normal). buf_info needs the
          * matching permutation 0x3210, so set it directly rather than via the
@@ -1826,7 +2169,16 @@ void nova_draw_internal(GLenum mode, GLint first, GLsizei count, int is_elements
          * Wolfenstein-RPG walls under the real projection) before they reach
          * PICA, which can't near-clip them. Falls through to the normal draw
          * when nothing crosses near (the common case). */
-        if (!nova_basic_near_clip(mode, prim, dst_start, count, internal_stride, pos_elements)) {
+        if (cube_draw) {
+            /* Own loader layout (pos3f + uv3f + col4ub); the near-clip helper
+             * only understands the 24-byte [pos3|uv2|col4] buffer, so cube
+             * draws skip it — a cube map is a skybox/environment lookup, always
+             * well inside the frustum in practice. */
+            nova_setup_attr_info_cube();
+            nova_setup_buf_info(dst_start, internal_stride);
+            if (mode == GL_QUADS) draw_emulated_quads(count);
+            else                  C3D_DrawArrays(prim, 0, count);
+        } else if (!nova_basic_near_clip(mode, prim, dst_start, count, internal_stride, pos_elements)) {
             draw_packed_run(mode, prim, dst_start, count, internal_stride, pos_elements);
         }
     }
@@ -1844,6 +2196,10 @@ GLenum glGetError(void) {
 
 void novaDrawClipspaceTris(const void *verts, int vertex_count) {
     if (!verts || vertex_count <= 0) return;
+    if (!nova_draw_target_complete()) {
+        gl_set_error(GL_INVALID_FRAMEBUFFER_OPERATION);
+        return;
+    }
     if (g.cull_face_enabled && g.cull_face_mode == GL_FRONT_AND_BACK) return;
 
 #if !NOVAGL_BATCH_CLIPSPACE
@@ -1937,9 +2293,13 @@ void glFinish(void) {
          * citro3d render queue owns the P3D callback. FrameEnd+SYNCDRAW
          * begin is the sanctioned mid-stream drain. */
         C3D_FrameEnd(0);
+        g.in_frame = 0;
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-        if (g.current_target)
+        g.in_frame = 1;
+        if (g.current_target) {
             C3D_FrameDrawOn(g.current_target);
+            nova_reapply_viewport(); /* FrameDrawOn resets the viewport */
+        }
         nova_wait_tag("[W] glFinish<");
         g.p3d_pending = 0;
     }

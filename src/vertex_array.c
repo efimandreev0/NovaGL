@@ -38,11 +38,18 @@ void glTexCoordPointer(GLint size, GLenum type, GLsizei stride, const GLvoid *po
         gl_set_error(GL_INVALID_ENUM);
         return;
     }
-    g.va_texcoord.size = size;
-    g.va_texcoord.type = type;
-    g.va_texcoord.stride = stride;
-    g.va_texcoord.pointer = pointer;
-    g.va_texcoord.vbo_id = g.bound_array_buffer;
+    /* Per-unit routing (see va_texcoord_aux in context.h): unit 0 keeps the
+     * legacy array every draw path reads; units 1+ get their own slot so a
+     * second UV set (lightmaps) can never clobber the base UVs. */
+    NovaVertArray *va = &g.va_texcoord;
+    int unit = g.client_active_texture_unit;
+    if (unit > 0 && unit < NOVA_MAX_TEXTURE_UNITS)
+        va = &g.va_texcoord_aux[unit - 1];
+    va->size = size;
+    va->type = type;
+    va->stride = stride;
+    va->pointer = pointer;
+    va->vbo_id = g.bound_array_buffer;
 }
 
 void glColorPointer(GLint size, GLenum type, GLsizei stride, const GLvoid *pointer) {
@@ -86,21 +93,42 @@ void glNormalPointer(GLenum type, GLsizei stride, const GLvoid *pointer) {
     g.va_normal.vbo_id = g.bound_array_buffer;
 }
 
-void glEnableClientState(GLenum cap) {
-    if (cap == GL_VERTEX_ARRAY) g.va_vertex.enabled = 1;
-    else if (cap == GL_TEXTURE_COORD_ARRAY) g.va_texcoord.enabled = 1;
-    else if (cap == GL_COLOR_ARRAY) g.va_color.enabled = 1;
-    else if (cap == GL_NORMAL_ARRAY) g.va_normal.enabled = 1;
-    else gl_set_error(GL_INVALID_ENUM);
+/* GL_TEXTURE_COORD_ARRAY is scoped to the CLIENT active texture unit (GLES1
+ * §2.8 / glClientActiveTexture) — exactly like glTexCoordPointer above, which
+ * already routes into va_texcoord_aux. Without this the enable always landed on
+ * unit 0: a lightmap pass doing
+ *     glClientActiveTexture(GL_TEXTURE1); glTexCoordPointer(...);
+ *     glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+ * stored the unit-1 pointer but marked unit 0 enabled, so apply_gpu_state's
+ * second-UV-set drop rule never fired and unit 1 sampled with unit 0's UVs.
+ * glEnable/glDisable(GL_TEXTURE_COORD_ARRAY) in state.c has always done this;
+ * glEnableClientState is the entry point apps actually use. */
+static void set_client_array_enabled(GLenum cap, int on) {
+    switch (cap) {
+        case GL_VERTEX_ARRAY:  g.va_vertex.enabled = on;  break;
+        case GL_COLOR_ARRAY:   g.va_color.enabled = on;   break;
+        case GL_NORMAL_ARRAY:  g.va_normal.enabled = on;  break;
+        case GL_TEXTURE_COORD_ARRAY: {
+            int unit = g.client_active_texture_unit;
+            if (unit > 0 && unit < NOVA_MAX_TEXTURE_UNITS) {
+                if (g.va_texcoord_aux[unit - 1].enabled != on) {
+                    g.va_texcoord_aux[unit - 1].enabled = on;
+                    g.tev_dirty = 1; /* unit drop-rule input changed */
+                }
+            } else {
+                g.va_texcoord.enabled = on;
+            }
+            break;
+        }
+        default:
+            gl_set_error(GL_INVALID_ENUM);
+            break;
+    }
 }
 
-void glDisableClientState(GLenum cap) {
-    if (cap == GL_VERTEX_ARRAY) g.va_vertex.enabled = 0;
-    else if (cap == GL_TEXTURE_COORD_ARRAY) g.va_texcoord.enabled = 0;
-    else if (cap == GL_COLOR_ARRAY) g.va_color.enabled = 0;
-    else if (cap == GL_NORMAL_ARRAY) g.va_normal.enabled = 0;
-    else gl_set_error(GL_INVALID_ENUM);
-}
+void glEnableClientState(GLenum cap) { set_client_array_enabled(cap, 1); }
+
+void glDisableClientState(GLenum cap) { set_client_array_enabled(cap, 0); }
 
 // ---- VAO ----
 // real now, not a lie. a VAO just hold the 4 client arrays + index buffer.
@@ -181,6 +209,18 @@ void glDeleteVertexArrays(GLsizei n, const GLuint *arrays) {
 // arrays: 0=position, 2=normal, 3=color, 8=texcoord0. apps that use weird custom
 // indexes (from glGetAttribLocation, wich we return -1 anyway) fall trough to the
 // warn. not perfect but cover the typical case.
+/* Generic-attribute query tokens (values fixed by the spec). */
+#ifndef GL_VERTEX_ATTRIB_ARRAY_ENABLED
+#define GL_VERTEX_ATTRIB_ARRAY_ENABLED        0x8622
+#define GL_VERTEX_ATTRIB_ARRAY_SIZE           0x8623
+#define GL_VERTEX_ATTRIB_ARRAY_STRIDE         0x8624
+#define GL_VERTEX_ATTRIB_ARRAY_TYPE           0x8625
+#define GL_CURRENT_VERTEX_ATTRIB              0x8626
+#define GL_VERTEX_ATTRIB_ARRAY_POINTER        0x8645
+#define GL_VERTEX_ATTRIB_ARRAY_NORMALIZED     0x886A
+#define GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING 0x889F
+#endif
+
 #define NOVA_ATTR_POSITION 0
 #define NOVA_ATTR_NORMAL   2
 #define NOVA_ATTR_COLOR    3
@@ -207,8 +247,29 @@ static GLenum generic_attrib_cap(GLuint index) {
 
 void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride,
                            const GLvoid *pointer) {
-    // normalized flag we cant fully honor, but the conventional layout lines up
-    // (color = normalized ubyte, position/texcoord = float) so it mostly fine.
+    if (index >= 16 || size < 1 || size > 4 || stride < 0) {
+        gl_set_error(GL_INVALID_VALUE);
+        return;
+    }
+    /* PICA's attribute fetch requires element-aligned bases; the DMP CTR driver
+     * raises GL_INVALID_VALUE for a misaligned float/short pointer
+     * (vertarraystate.c). Only meaningful for client-side arrays — with a VBO
+     * bound `pointer` is an offset, and the zero-copy path checks the resolved
+     * address itself (ms_resolve_attr) before deciding to fetch in hardware. */
+    if (g.bound_array_buffer == 0 &&
+        ((type == GL_FLOAT && ((uintptr_t) pointer & 3)) ||
+         ((type == GL_SHORT || type == GL_UNSIGNED_SHORT) && ((uintptr_t) pointer & 1)))) {
+        gl_set_error(GL_INVALID_VALUE);
+        return;
+    }
+    /* `normalized` is deliberately NOT enforced. NovaGL's fixed-function
+     * aliases have a fixed interpretation (the colour array is always treated
+     * as normalized, position/texcoord/normal never are), and the DMP driver
+     * rejects any normalized attribute outright — but raising an error here
+     * would make the whole glVertexAttribPointer call a no-op, dropping the
+     * array and with it the geometry. Engines that pass GL_FALSE for a
+     * ubyte colour array (common) would break for a flag we cannot act on
+     * either way. Accepting is the lesser evil. */
     (void) normalized;
     switch (index) {
         case NOVA_ATTR_POSITION: glVertexPointer(size, type, stride, pointer);   break;
@@ -228,4 +289,124 @@ void glEnableVertexAttribArray(GLuint index) {
 void glDisableVertexAttribArray(GLuint index) {
     GLenum cap = generic_attrib_cap(index);
     if (cap) glDisableClientState(cap);
+}
+
+GLboolean glIsVertexArray(GLuint array) {
+    return (array > 0 && array < NOVA_MAX_VAOS && g.vaos[array].in_use) ? GL_TRUE : GL_FALSE;
+}
+
+/* ---- current generic vertex attributes ----
+ * The GL2 way of setting a constant attribute. Routed onto the same
+ * fixed-function aliases as glVertexAttribPointer (0=position, 2=normal,
+ * 3=colour, 8=texcoord) — only the ones that HAVE a current-value equivalent do
+ * anything: colour and normal. Missing components default to (0,0,0,1), exactly
+ * as the DMP CTR driver fills them (vertcurrstate.c). */
+void glVertexAttrib4fv(GLuint index, const GLfloat *v) {
+    if (!v) return;
+    switch (index) {
+        case NOVA_ATTR_COLOR:  glColor4f(v[0], v[1], v[2], v[3]); break;
+        case NOVA_ATTR_NORMAL: glNormal3f(v[0], v[1], v[2]);      break;
+        default: warn_unknown_attrib(index); break;
+    }
+}
+
+void glVertexAttrib4f(GLuint index, GLfloat v0, GLfloat v1, GLfloat v2, GLfloat v3) {
+    GLfloat v[4] = {v0, v1, v2, v3};
+    glVertexAttrib4fv(index, v);
+}
+
+void glVertexAttrib3f(GLuint index, GLfloat v0, GLfloat v1, GLfloat v2) {
+    GLfloat v[4] = {v0, v1, v2, 1.0f};
+    glVertexAttrib4fv(index, v);
+}
+
+void glVertexAttrib2f(GLuint index, GLfloat v0, GLfloat v1) {
+    GLfloat v[4] = {v0, v1, 0.0f, 1.0f};
+    glVertexAttrib4fv(index, v);
+}
+
+void glVertexAttrib1f(GLuint index, GLfloat v0) {
+    GLfloat v[4] = {v0, 0.0f, 0.0f, 1.0f};
+    glVertexAttrib4fv(index, v);
+}
+
+void glVertexAttrib3fv(GLuint index, const GLfloat *v) {
+    if (v) glVertexAttrib3f(index, v[0], v[1], v[2]);
+}
+
+void glVertexAttrib2fv(GLuint index, const GLfloat *v) {
+    if (v) glVertexAttrib2f(index, v[0], v[1]);
+}
+
+void glVertexAttrib1fv(GLuint index, const GLfloat *v) {
+    if (v) glVertexAttrib1f(index, v[0]);
+}
+
+/* ---- generic attribute queries ----
+ * Report the state of whichever fixed-function array the index aliases. An
+ * index with no alias reads back as a disabled, unbound array rather than an
+ * error, so introspection loops (`for i < GL_MAX_VERTEX_ATTRIBS`) terminate
+ * cleanly. */
+static const NovaVertArray *generic_attrib_array(GLuint index) {
+    switch (index) {
+        case NOVA_ATTR_POSITION: return &g.va_vertex;
+        case NOVA_ATTR_NORMAL:   return &g.va_normal;
+        case NOVA_ATTR_COLOR:    return &g.va_color;
+        case NOVA_ATTR_TEXCOORD: return &g.va_texcoord;
+        default:                 return NULL;
+    }
+}
+
+void glGetVertexAttribiv(GLuint index, GLenum pname, GLint *params) {
+    if (!params) return;
+    if (index >= 16) { gl_set_error(GL_INVALID_VALUE); return; }
+    const NovaVertArray *va = generic_attrib_array(index);
+    switch (pname) {
+        case GL_VERTEX_ATTRIB_ARRAY_ENABLED:        params[0] = va ? va->enabled : 0; return;
+        case GL_VERTEX_ATTRIB_ARRAY_SIZE:           params[0] = va ? va->size : 4; return;
+        case GL_VERTEX_ATTRIB_ARRAY_STRIDE:         params[0] = va ? va->stride : 0; return;
+        case GL_VERTEX_ATTRIB_ARRAY_TYPE:           params[0] = va ? (GLint) va->type : GL_FLOAT; return;
+        case GL_VERTEX_ATTRIB_ARRAY_NORMALIZED:     params[0] = 0; return;
+        case GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING: params[0] = va ? (GLint) va->vbo_id : 0; return;
+        case GL_CURRENT_VERTEX_ATTRIB:
+            if (index == NOVA_ATTR_COLOR) {
+                for (int i = 0; i < 4; i++) params[i] = (GLint) g.cur_color[i];
+            } else if (index == NOVA_ATTR_NORMAL) {
+                params[0] = (GLint) g.cur_normal[0]; params[1] = (GLint) g.cur_normal[1];
+                params[2] = (GLint) g.cur_normal[2]; params[3] = 1;
+            } else {
+                params[0] = params[1] = params[2] = 0; params[3] = 1;
+            }
+            return;
+        default:
+            gl_set_error(GL_INVALID_ENUM);
+            return;
+    }
+}
+
+void glGetVertexAttribfv(GLuint index, GLenum pname, GLfloat *params) {
+    if (!params) return;
+    if (index >= 16) { gl_set_error(GL_INVALID_VALUE); return; }
+    if (pname == GL_CURRENT_VERTEX_ATTRIB) {
+        if (index == NOVA_ATTR_COLOR) {
+            for (int i = 0; i < 4; i++) params[i] = g.cur_color[i];
+        } else if (index == NOVA_ATTR_NORMAL) {
+            params[0] = g.cur_normal[0]; params[1] = g.cur_normal[1];
+            params[2] = g.cur_normal[2]; params[3] = 1.0f;
+        } else {
+            params[0] = params[1] = params[2] = 0.0f; params[3] = 1.0f;
+        }
+        return;
+    }
+    GLint iv[4] = {0, 0, 0, 0};
+    glGetVertexAttribiv(index, pname, iv);
+    params[0] = (GLfloat) iv[0];
+}
+
+void glGetVertexAttribPointerv(GLuint index, GLenum pname, GLvoid **pointer) {
+    if (!pointer) return;
+    if (index >= 16) { gl_set_error(GL_INVALID_VALUE); return; }
+    if (pname != GL_VERTEX_ATTRIB_ARRAY_POINTER) { gl_set_error(GL_INVALID_ENUM); return; }
+    const NovaVertArray *va = generic_attrib_array(index);
+    pointer[0] = va ? (GLvoid *) va->pointer : NULL;
 }

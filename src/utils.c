@@ -163,9 +163,19 @@ void nova_midframe_drain(void) {
         return;
     nova_wait_tag("[W] drain>");
     C3D_FrameEnd(0);
+    g.in_frame = 0;
     C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-    if (g.current_target)
+    g.in_frame = 1;
+    if (g.current_target) {
         C3D_FrameDrawOn(g.current_target);
+        /* C3D_FrameDrawOn ends with C3D_SetViewport(0, 0, target_w, target_h)
+         * — it RESETS the viewport to the whole target (citro3d renderqueue.c
+         * :185). This drain hands control straight back to the application
+         * mid-frame, so without re-emitting the GL viewport every subsequent
+         * draw this frame renders through the full-surface viewport instead of
+         * the one glViewport asked for. */
+        nova_reapply_viewport();
+    }
     g.p3d_pending = 0;
     g.ring_synced_this_frame = 1;
     nova_wait_tag("[W] drain<");
@@ -270,9 +280,13 @@ void *linear_alloc_ring(void *base, int *offset, int size, int capacity) {
             if (g.p3d_pending && !g.ring_synced_this_frame) {
                 ring_crumb("[NovaRing] overflow fallback: size=%d KB cap=%d KB - sync", size / 1024, capacity / 1024);
                 C3D_FrameEnd(0);
+                g.in_frame = 0;
                 C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-                if (g.current_target)
+                g.in_frame = 1;
+                if (g.current_target) {
                     C3D_FrameDrawOn(g.current_target);
+                    nova_reapply_viewport(); /* FrameDrawOn resets the viewport */
+                }
                 g.p3d_pending = 0;
                 g.ring_synced_this_frame = 1;
                 ring_crumb("[NovaRing] sync done - wrapped", 0, 0);
@@ -297,7 +311,7 @@ static int clampi(int x, int lo, int hi) {
     return x < lo ? lo : (x > hi ? hi : x);
 }
 
-static void apply_scissor_box(void) {
+void nova_apply_scissor_box(void) {
     C3D_FrameBuf *fb = g.current_target ? &g.current_target->frameBuf : NULL;
     const int native_w = fb ? (int)fb->width : NOVA_SCREEN_H;
     const int native_h = fb ? (int)fb->height : NOVA_SCREEN_W;
@@ -309,14 +323,27 @@ static void apply_scissor_box(void) {
 
     if (g.bound_fbo == 0) {
         /* Screen is rendered sideways (per-draw tilt); scissor rotated to
-         * match. Logical screen is 400x240 (NOT fb-derived: the app surface fb
-         * is POT-padded). */
-        const int logical_w = NOVA_SCREEN_W; /* 400 */
-        const int logical_h = NOVA_SCREEN_H; /* 240 */
+         * match. Logical dims follow the CURRENT screen target (NOT fb-derived:
+         * the app surface fb is POT-padded): top/app/right-eye = 400x240,
+         * bottom = 320x240. Using 400 for the bottom displaced every scissor
+         * rect by 80px along the native axis (and pushed coords past the
+         * 320-tall framebuffer) — bottom-screen GUI panes clipped away. */
+        int logical_w = nova_screen_logical_w();          /* 400 / 320 */
+        int logical_h = NOVA_SCREEN_H;                    /* 240 */
         x0 = clampi(x0, 0, logical_w);
         x1 = clampi(x1, 0, logical_w);
         y0 = clampi(y0, 0, logical_h);
         y1 = clampi(y1, 0, logical_h);
+
+        /* Zero-area rect (w/h of 0, or clamped away entirely) must reject
+         * EVERYTHING. citro3d encodes the max corner as right-1/bottom-1, so
+         * an empty NORMAL rect would u32-underflow into a band that PASSES
+         * fragments. Inverted full-surface rect = all fragments culled. */
+        if (x1 <= x0 || y1 <= y0) {
+            C3D_SetScissor(GPU_SCISSOR_INVERT, 0, 0,
+                           (u32)logical_h, (u32)logical_w);
+            return;
+        }
 
         C3D_SetScissor(GPU_SCISSOR_NORMAL,
                        (u32)y0,
@@ -324,19 +351,98 @@ static void apply_scissor_box(void) {
                        (u32)y1,
                        (u32)(logical_w - x0));
     } else {
-        const int logical_w = native_w;
-        const int logical_h = native_h;
+        /* FBO rendering is bottom-natural (identity tilt, viewport passes y
+         * straight through), so GL window y == native y and the rect goes to
+         * the register UNFLIPPED — the DMP driver writes scissorBottom into
+         * POS0.y verbatim (shadermanager scissor validator). The old
+         * `logical_h - y` flip mirrored every non-centered rect, and did so
+         * around the POT-PADDED frameBuf height, clipping the bottom rows of
+         * every NPOT-logical FBO. Clamp against the attachment's LOGICAL
+         * size; the POT pad above it is out of bounds for GL. */
+        int logical_w = native_w;
+        int logical_h = native_h;
+        if (g.bound_fbo > 0 && g.bound_fbo < NOVA_MAX_FBOS) {
+            GLuint ctex = g.fbos[g.bound_fbo].color_tex_id;
+            if (ctex > 0 && ctex < NOVA_MAX_TEXTURES && g.textures[ctex].allocated) {
+                logical_w = g.textures[ctex].width;
+                logical_h = g.textures[ctex].height;
+            }
+        }
         x0 = clampi(x0, 0, logical_w);
         x1 = clampi(x1, 0, logical_w);
         y0 = clampi(y0, 0, logical_h);
         y1 = clampi(y1, 0, logical_h);
 
+        if (x1 <= x0 || y1 <= y0) {
+            /* Cover the full POT surface so nothing survives the invert. */
+            C3D_SetScissor(GPU_SCISSOR_INVERT, 0, 0,
+                           (u32)native_w, (u32)native_h);
+            return;
+        }
+
         C3D_SetScissor(GPU_SCISSOR_NORMAL,
                        (u32)x0,
-                       (u32)(logical_h - y1),
+                       (u32)y0,
                        (u32)x1,
-                       (u32)(logical_h - y0));
+                       (u32)y1);
     }
+}
+
+/* Does the current scissor rect cover the entire draw surface? glClear only has
+ * to take the (slower, scissor-aware) quad path when it does NOT. */
+int nova_scissor_covers_target(void) {
+    if (!g.scissor_test_enabled) return 1;
+    int lw, lh;
+    if (g.bound_fbo == 0) {
+        lw = nova_screen_logical_w();
+        lh = NOVA_SCREEN_H;
+    } else if (g.bound_fbo < NOVA_MAX_FBOS) {
+        GLuint ctex = g.fbos[g.bound_fbo].color_tex_id;
+        if (ctex > 0 && ctex < NOVA_MAX_TEXTURES && g.textures[ctex].allocated) {
+            lw = g.textures[ctex].width;
+            lh = g.textures[ctex].height;
+        } else {
+            return 1;
+        }
+    } else {
+        return 1;
+    }
+    return g.scissor_x <= 0 && g.scissor_y <= 0 &&
+           g.scissor_x + g.scissor_w >= lw && g.scissor_y + g.scissor_h >= lh;
+}
+
+void nova_reapply_viewport(void) {
+    if (g.bound_fbo == 0) {
+        /* Screen path is drawn sideways: native x = GL y, native y runs
+         * OPPOSITE to GL x (a fullscreen-centered viewport hid this — the
+         * mirror of a centered rect is itself). The rect's native-y origin
+         * is therefore logical_w - (x + w), mirroring the origin, not
+         * passing x through. Derived from the tilt matrix; it is the exact
+         * transform apply_scissor_box uses for the same axis. */
+        int mx = nova_screen_logical_w() - g.vp_x - g.vp_w;
+        if (mx < 0) mx = 0; /* register is unsigned; oversize viewports pin to 0 */
+        C3D_SetViewport((u32)g.vp_y, (u32)mx, (u32)g.vp_h, (u32)g.vp_w);
+    } else {
+        C3D_SetViewport((u32)g.vp_x, (u32)g.vp_y, (u32)g.vp_w, (u32)g.vp_h);
+    }
+    /* C3D_SetViewport does NOT only set the viewport: it also force-writes
+     *     ctx->scissor[0] = GPU_SCISSOR_DISABLE;
+     * and flags C3DiF_Scissor (citro3d base.c). So every viewport change
+     * silently TURNS THE SCISSOR OFF at the register level. Nothing in NovaGL
+     * put it back — glViewport doesn't touch NOVA_DIRTY_SCISSOR — so an app
+     * that set up a scissor and then changed viewport (camera switch, RTT pass,
+     * split-screen) kept drawing unclipped until something else happened to
+     * dirty the scissor. Re-dirty it here, which covers every call site at
+     * once: glViewport, the FBO binds/attaches, the mid-frame drain, glFinish
+     * and the blit restores. */
+    g.state_dirty_bits |= NOVA_DIRTY_SCISSOR;
+
+    g.vp_applied_x = g.vp_x;
+    g.vp_applied_y = g.vp_y;
+    g.vp_applied_w = g.vp_w;
+    g.vp_applied_h = g.vp_h;
+    g.vp_applied_fbo0 = (g.bound_fbo == 0);
+    g.vp_applied_valid = 1;
 }
 
 void dl_record_translate(float x, float y, float z) {
@@ -603,13 +709,28 @@ GPU_TEXCOLOR gl_to_gpu_texfmt(GLenum format, GLenum type) {
         if (type == GL_UNSIGNED_SHORT_4_4_4_4) return GPU_RGBA4;
         if (type == GL_UNSIGNED_SHORT_5_5_5_1) return GPU_RGBA5551;
     }
-    if (format == GL_RGB) {
+    if (format == GL_RGB || format == GL_BGR) {
+        /* PICA has a native 24-bit RGB8 texel (the DMP driver's TF_R8G8B8, and
+         * citro3d sizes/mip-generates it), so an opaque RGB upload does NOT
+         * need to be widened to RGBA8 — that wasted a full byte per texel, i.e.
+         * 33% of linear RAM on every opaque texture in the scene. Opt out with
+         * -DNOVAGL_NO_RGB8_TEXTURES=1 to restore the old RGBA8 widening. */
+#ifndef NOVAGL_NO_RGB8_TEXTURES
+        if (type == GL_UNSIGNED_BYTE) return GPU_RGB8;
+#else
         if (type == GL_UNSIGNED_BYTE) return GPU_RGBA8;
+#endif
         if (type == GL_UNSIGNED_SHORT_5_6_5) return GPU_RGB565;
     }
     if (format == GL_LUMINANCE) return GPU_L8;
     if (format == GL_LUMINANCE_ALPHA) return GPU_LA8;
     if (format == GL_LUMINANCE_ALPHA4_NOVA) return GPU_LA4;
+    /* GPU_A8 samples RGB = 0 on PICA — correct for GL_COMBINE (spec defines an
+     * ALPHA texture's RGB as 0 there) but NOT for the fixed env modes, where
+     * the fragment colour must pass through (Cv = Cp; fonts/UI died black
+     * otherwise). The fixed-mode half is handled in apply_gpu_state via
+     * TexSlot.alpha_only: the TEV RGB half REPLACEs with the incoming colour,
+     * so the sampled RGB never matters there. */
     if (format == GL_ALPHA) return GPU_A8;
     return GPU_RGBA8;
 }
@@ -636,13 +757,12 @@ int gpu_texfmt_bpp(GPU_TEXCOLOR fmt) {
  * texture.c) then uses a transient malloc/free for that one upload. Matches the
  * 1MB HW-swizzle staging cap. After many frames with no large upload the buffer
  * is shrunk back to a small floor so a one-off big-ish texture doesn't pin RAM. */
-#define NOVA_TEX_STAGING_CAP    (1024 * 1024)
-#define NOVA_TEX_STAGING_FLOOR  (256 * 1024)
-#define NOVA_TEX_STAGING_SHRINK_FRAMES 240
+/* Cap/floor/idle-window come from the memory-mode policy (mem.c) — RAM_SAVING
+ * halves the cap and shrinks back four times sooner. */
 static int s_tex_staging_idle_frames = 0;
 
 void *get_tex_staging(int size) {
-    if (size > NOVA_TEX_STAGING_CAP) {
+    if (size > nova_mem_staging_cap) {
         /* Over cap: do NOT grow the persistent buffer. Caller falls back to a
          * transient allocation for this upload. */
         return NULL;
@@ -664,14 +784,14 @@ void *get_tex_staging(int size) {
  * mid-size upload doesn't pin ~1MB forever. Cheap: only reallocs on the exact
  * frame the idle counter trips, and only if the buffer is above the floor. */
 void nova_tex_staging_tick(void) {
-    if (g.tex_staging_size <= NOVA_TEX_STAGING_FLOOR)
+    if (g.tex_staging_size <= nova_mem_staging_floor)
         return;
-    if (++s_tex_staging_idle_frames < NOVA_TEX_STAGING_SHRINK_FRAMES)
+    if (++s_tex_staging_idle_frames < nova_mem_staging_shrink_frames)
         return;
-    void *shrunk = realloc(g.tex_staging, (size_t) NOVA_TEX_STAGING_FLOOR);
+    void *shrunk = realloc(g.tex_staging, (size_t) nova_mem_staging_floor);
     if (shrunk) {
         g.tex_staging = shrunk;
-        g.tex_staging_size = NOVA_TEX_STAGING_FLOOR;
+        g.tex_staging_size = nova_mem_staging_floor;
     }
     s_tex_staging_idle_frames = 0;
 }
@@ -911,18 +1031,33 @@ void apply_depth_map(void) {
      * the FAR plane". In PICA's inverted-depth buffer, far = small value,
      * so we SUBTRACT (was += before, pushing the wrong direction).
      *
-     * Magnitude follows the DMP GLES2 driver exactly: one `unit` = one LSB
-     * of the bound depth buffer (units/16777215 for D24, units/65535 for
-     * D16 — their statevalidator's IF_GL_TRI_OFFSET block). `factor`
-     * (slope scale) has no PICA equivalent; DMP stores and ignores it, we
-     * do the same. The old 0.0001f-per-unit guess was ~1700 D24 LSBs per
-     * unit — glPolygonOffset(-4,-4)-style decal calls pulled geometry
-     * whole percents of the depth range forward (through walls / punched
-     * holes). Ports that tuned against the old behaviour can restore a
-     * multiplier with -DNOVAGL_POLYGON_OFFSET_UNITS_SCALE=<float>. */
+     * `units` magnitude follows the DMP GLES2 driver exactly: one `unit` =
+     * one LSB of the bound depth buffer (units/16777215 for D24,
+     * units/65535 for D16 — their statevalidator's IF_GL_TRI_OFFSET
+     * block). The old 0.0001f-per-unit guess was ~1700 D24 LSBs per unit —
+     * glPolygonOffset(-4,-4)-style decal calls pulled geometry whole
+     * percents of the depth range forward (through walls / punched holes).
+     * Ports that tuned against the old behaviour can restore a multiplier
+     * with -DNOVAGL_POLYGON_OFFSET_UNITS_SCALE=<float>.
+     *
+     * `factor` (slope scale) has no PICA equivalent — the DMP driver stores
+     * and ignores it. Ignoring it here is NOT enough for ports though:
+     * multipass overlays rely on the slope term for almost all of their
+     * bias (Sandstorm's OffsetMaterialRenderer passes (-1.0, -0.2): 0.2 LSB
+     * of units is nothing, the -1.0 factor did the real work on Android),
+     * and without it coplanar passes per-pixel z-fight ("live noise" on
+     * every decaled wall). Approximate the per-polygon slope `m` with a
+     * fixed representative value: one factor unit = a small fraction of
+     * the depth range. Default 6e-5 (~1000 D24 LSBs) — an order of
+     * magnitude below the old hole-punching per-unit scale, but enough to
+     * clear interpolation error on sloped mid-distance geometry. Tune per
+     * port with -DNOVAGL_POLYGON_OFFSET_FACTOR_SCALE=<float>. */
     if (g.polygon_offset_fill_enabled) {
 #ifndef NOVAGL_POLYGON_OFFSET_UNITS_SCALE
 #define NOVAGL_POLYGON_OFFSET_UNITS_SCALE 1.0f
+#endif
+#ifndef NOVAGL_POLYGON_OFFSET_FACTOR_SCALE
+#define NOVAGL_POLYGON_OFFSET_FACTOR_SCALE 6.0e-5f
 #endif
 #ifdef NOVAGL_FBO_DEPTH24_STENCIL8
         const float depth_lsb = 1.0f / 16777215.0f; /* all targets D24(+S8) */
@@ -932,6 +1067,7 @@ void apply_depth_map(void) {
                                                    : (1.0f / 16777215.0f);
 #endif
         offset -= g.polygon_offset_units * depth_lsb * NOVAGL_POLYGON_OFFSET_UNITS_SCALE;
+        offset -= g.polygon_offset_factor * NOVAGL_POLYGON_OFFSET_FACTOR_SCALE;
     }
 
     C3D_DepthMap(true, scale, offset);
@@ -953,9 +1089,15 @@ void apply_depth_map(void) {
 void nova_clear_early_depth(void) {
     if (!g.early_z_allowed)
         return;
+    /* Clear VALUE follows glClearDepth like the regular depth clear does
+     * (clear.c packs (1-clear_depth)*0xFFFFFF into the D24 half). Today
+     * OpenMW always clears to the default 1.0 -> early value 0 ("far",
+     * everything passes), but a future reverse-Z path would clear to 0.0
+     * and a hardcoded 0 here would early-reject the whole scene. */
+    u32 dval = (u32) ((1.0f - g.clear_depth) * 0xFFFFFF + 0.5f) & 0xFFFFFFu;
     GPUCMD_AddMaskedWrite(GPUREG_EARLYDEPTH_TEST1, 0x1, 1);
     GPUCMD_AddWrite(GPUREG_EARLYDEPTH_TEST2, 1);
-    GPUCMD_AddMaskedWrite(GPUREG_EARLYDEPTH_DATA, 0x7, 0);
+    GPUCMD_AddMaskedWrite(GPUREG_EARLYDEPTH_DATA, 0x7, dval);
     GPUCMD_AddWrite(GPUREG_EARLYDEPTH_CLEAR, 1);
     g.state_dirty_bits |= NOVA_DIRTY_EARLY_DEPTH;
 }
@@ -1008,12 +1150,18 @@ static GPU_TEVSRC get_tev_src_explicit(GLenum gl_src) {
 
 GPU_COMBINEFUNC gl_to_gpu_combinefunc(GLenum gl_func) {
     switch (gl_func) {
+        /* Opcode numbers verified against the DMP CTR driver's combiner table
+         * (shadermanager.c, TEXENV*_COMBINE_RGB): REPLACE 0, MODULATE 1, ADD 2,
+         * ADD_SIGNED 3, INTERPOLATE 4, SUBTRACT 5, DOT3_RGB 6, DOT3_RGBA 7,
+         * MULT_ADD 8, ADD_MULT 9 — libctru's GPU_* names map 1:1. */
         case GL_REPLACE:     return GPU_REPLACE;
         case GL_MODULATE:    return GPU_MODULATE;
         case GL_ADD:         return GPU_ADD;
+        case GL_ADD_SIGNED:  return GPU_ADD_SIGNED;   /* (s0 + s1) - 0.5 */
         case GL_INTERPOLATE: return GPU_INTERPOLATE;
         case GL_SUBTRACT:    return GPU_SUBTRACT;
-        case GL_DOT3_RGBA_ARB: return GPU_DOT3_RGBA;
+        case GL_DOT3_RGB:    return GPU_DOT3_RGB;     /* == GL_DOT3_RGB_ARB */
+        case GL_DOT3_RGBA_ARB: return GPU_DOT3_RGBA;  /* == GL_DOT3_RGBA */
         case GL_MULT_ADD_NOVA: return GPU_MULTIPLY_ADD; /* (s0*s1)+s2 */
         default:             return GPU_REPLACE;
     }
@@ -1049,13 +1197,34 @@ void nova_apply_light_env(void) {
     if (g.light_dirty || !g.light_env_built) {
         C3D_LightEnvInit(&g.light_env);
 
+        /* GL_COLOR_MATERIAL: the components named by glColorMaterial's mode
+         * track the CURRENT colour instead of the glMaterial store. PICA has no
+         * per-vertex material path (both the DMP driver and citro3d fold
+         * material x light into per-light registers on the CPU), so this
+         * resolves once per draw from g.cur_color. */
+        const float *m_amb = g.mat_ambient, *m_dif = g.mat_diffuse;
+        const float *m_spc = g.mat_specular, *m_emi = g.mat_emission;
+        if (g.color_material_enabled) {
+            switch (g.color_material_mode) {
+                case GL_AMBIENT:              m_amb = g.cur_color; break;
+                case GL_DIFFUSE:              m_dif = g.cur_color; break;
+                case GL_SPECULAR:             m_spc = g.cur_color; break;
+                case GL_EMISSION:             m_emi = g.cur_color; break;
+                case GL_AMBIENT_AND_DIFFUSE:  /* the GL default */
+                default:                      m_amb = m_dif = g.cur_color; break;
+            }
+        }
+
         C3D_Material mtl;
-        /* BGR order to match C3D's internal convention. */
-        mtl.ambient[0]   = g.mat_ambient[2];  mtl.ambient[1]   = g.mat_ambient[1];  mtl.ambient[2]   = g.mat_ambient[0];
-        mtl.diffuse[0]   = g.mat_diffuse[2];  mtl.diffuse[1]   = g.mat_diffuse[1];  mtl.diffuse[2]   = g.mat_diffuse[0];
-        mtl.specular0[0] = g.mat_specular[2]; mtl.specular0[1] = g.mat_specular[1]; mtl.specular0[2] = g.mat_specular[0];
-        mtl.specular1[0] = 0.0f;              mtl.specular1[1] = 0.0f;              mtl.specular1[2] = 0.0f;
-        mtl.emission[0]  = g.mat_emission[2]; mtl.emission[1]  = g.mat_emission[1]; mtl.emission[2]  = g.mat_emission[0];
+        /* BGR order to match C3D's internal convention: C3D_LightEnvMaterial
+         * memcpy's the struct verbatim (unlike the C3D_Light* setters, which
+         * take r,g,b and swap internally), and the register packs channel 0 in
+         * the low bits = blue. */
+        mtl.ambient[0]   = m_amb[2]; mtl.ambient[1]   = m_amb[1]; mtl.ambient[2]   = m_amb[0];
+        mtl.diffuse[0]   = m_dif[2]; mtl.diffuse[1]   = m_dif[1]; mtl.diffuse[2]   = m_dif[0];
+        mtl.specular0[0] = m_spc[2]; mtl.specular0[1] = m_spc[1]; mtl.specular0[2] = m_spc[0];
+        mtl.specular1[0] = 0.0f;     mtl.specular1[1] = 0.0f;     mtl.specular1[2] = 0.0f;
+        mtl.emission[0]  = m_emi[2]; mtl.emission[1]  = m_emi[1]; mtl.emission[2]  = m_emi[0];
         C3D_LightEnvMaterial(&g.light_env, &mtl);
 
         /* GL_LIGHT_MODEL_AMBIENT — global ambient term. */
@@ -1063,10 +1232,17 @@ void nova_apply_light_env(void) {
                             g.light_model_ambient[1], g.light_model_ambient[2]);
 
         /* Specular distribution LUT (Phong). shininess 0 would flatten the LUT
-         * to a step; clamp to >=1 so unset-shininess materials still light. */
+         * to a step; clamp to >=1 so unset-shininess materials still light.
+         *
+         * The LUT input must be GPU_LUTINPUT_NH (Normal·HalfVector) — GL
+         * defines the specular term as (N·H)^shininess, and PICA computes the
+         * half-vector in hardware for exactly this. It used to be indexed by
+         * GPU_LUTINPUT_LN (Light·Normal), which evaluates (L·N)^shininess: not
+         * a highlight at all but a narrowed DIFFUSE lobe, welded to the light
+         * direction and completely unresponsive to camera movement. */
         float shininess = g.mat_shininess > 1.0f ? g.mat_shininess : 1.0f;
         LightLut_Phong(&g.light_lut_phong, shininess);
-        C3D_LightEnvLut(&g.light_env, GPU_LUT_D0, GPU_LUTINPUT_LN, false, &g.light_lut_phong);
+        C3D_LightEnvLut(&g.light_env, GPU_LUT_D0, GPU_LUTINPUT_NH, false, &g.light_lut_phong);
 
         int n = 0;
         for (int i = 0; i < NOVA_MAX_LIGHTS && n < NOVA_MAX_LIGHTS; i++) {
@@ -1145,6 +1321,48 @@ void novaClearExplicitTevStages(void) {
 }
 
 
+/* Recover the projection's near/far clip planes for the fog LUT.
+ *
+ * citro3d's FogLut_CalcZ needs them to invert the depth-buffer value back into
+ * an eye-space distance. Read them out of the CURRENT (un-fixed-up) GL
+ * projection matrix rather than storing them: a GL perspective matrix has
+ *   m[2][2] = -(f+n)/(f-n),  m[2][3] = -2fn/(f-n),  m[3][2] = -1
+ * so n = m23/(m22-1) and f = m23/(m22+1). An orthographic projection (m[3][2]
+ * == 0) has linear depth and no perspective to invert, so fall back to the fog
+ * range there — the exponential LUT is a poor fit for ortho anyway. */
+static void nova_fog_proj_planes(float *out_near, float *out_far) {
+    const C3D_Mtx *p = &g.proj_stack[g.proj_sp];
+    float m22 = p->r[2].z, m23 = p->r[2].w, m32 = p->r[3].z;
+    if (m32 < -0.5f) { /* perspective: w_clip = -z_eye */
+        float d1 = m22 - 1.0f, d2 = m22 + 1.0f;
+        if (fabsf(d1) > 1e-9f && fabsf(d2) > 1e-9f) {
+            float n = m23 / d1, f = m23 / d2;
+            if (n > 0.0f && f > n) { *out_near = n; *out_far = f; return; }
+        }
+    }
+    float n = (g.fog_start > 0.0f) ? g.fog_start : 1.0f;
+    float f = (g.fog_end > n) ? g.fog_end : (n + 1.0f);
+    *out_near = n;
+    *out_far = f;
+}
+
+/* Push the GL_TEXTURE matrix with the unit-0 NPOT compensation baked in.
+ * Uploads S(su,sv) * M — scale composed AFTER the client's matrix, so a
+ * client texmtx that translates/flips within logical [0,1] space still maps
+ * into the POT storage window correctly. Scaling the two output rows IS that
+ * product: (S*M).row0 = su * M.row0, (S*M).row1 = sv * M.row1. */
+static void upload_texmtx_npot(int loc) {
+    if (g.npot_su0 == 1.0f && g.npot_sv0 == 1.0f) {
+        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, loc, &g.tex_stack[g.tex_sp]);
+        return;
+    }
+    C3D_Mtx m = g.tex_stack[g.tex_sp];
+    float su = g.npot_su0, sv = g.npot_sv0;
+    m.r[0].x *= su; m.r[0].y *= su; m.r[0].z *= su; m.r[0].w *= su;
+    m.r[1].x *= sv; m.r[1].y *= sv; m.r[1].z *= sv; m.r[1].w *= sv;
+    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, loc, &m);
+}
+
 /* =========================================================================
  * CORE RENDER STATE APPLICATION
  * =========================================================================
@@ -1185,12 +1403,65 @@ void apply_gpu_state(void) {
               && !g.clipspace_mode_enabled;
     g.lighting_active = lit;
 
+    /* --- 1a. NPOT UV compensation (unit 0) ---------------------------------
+     * PICA has no NPOT storage: glTexImage2D pads to POT and the logical
+     * content occupies [0,w/pot_w]x[0,h/pot_h] of UV space — the same window
+     * every FBO blit samples (novaBlitTargetToFBO / novaGasComposite / the
+     * glCopyTexSubImage2D write window). Real GL clients sample [0,1], so an
+     * NPOT texture rendered through the normal pipeline showed its content
+     * shrunk into a corner with the padding exposed. In practice that means
+     * sized-NULL RTT targets (OSG FBO cameras, MyGUI dynamic textures,
+     * framebuffer captures): image uploads reaching us are POT already
+     * because NovaGL doesn't advertise NPOT support in GL_EXTENSIONS.
+     * Fix: bake (su,sv) into the texmtx uploaded below (upload_texmtx_npot);
+     * the selector must then avoid the basic shader, which skips the texmtx.
+     * Unit 0 only — the vertex shaders emit ONE texcoord for all units.
+     * The lighting shader has no texmtx either, so lit NPOT sampling stays
+     * uncompensated (no such case known: RTT consumers are unlit UI quads).
+     * Solid-optimized stubs are excluded: their width/height stay logical
+     * while storage is the 8x8 minimum, and any UV samples the one colour.
+     * The clipspace lane keeps its explicit-compensation contract
+     * (novaGetTexCoordScale) — its shader has no texmtx to bake into. */
+    float npot_su = 1.0f, npot_sv = 1.0f;
+    {
+        GLuint bt0 = g.bound_texture[0];
+        if (g.texture_2d_enabled_unit[0] && bt0 > 0 && bt0 < NOVA_MAX_TEXTURES) {
+            TexSlot *s0 = &g.textures[bt0];
+            if (s0->allocated && !s0->is_cube && !s0->is_solid_optimized) {
+                if (s0->pot_w > 0 && s0->width > 0 && s0->width != s0->pot_w)
+                    npot_su = (float) s0->width / (float) s0->pot_w;
+                if (s0->pot_h > 0 && s0->height > 0 && s0->height != s0->pot_h)
+                    npot_sv = (float) s0->height / (float) s0->pot_h;
+            }
+        }
+    }
+    /* A cube map on unit 0 forces the cube shader: it is the only variant that
+     * emits the third texture coordinate (texcoord0w), which PICA requires to
+     * address a cube. Unit 0 only — the vertex shaders emit one texcoord set. */
+    int cube0 = 0;
+    {
+        GLuint bt0 = g.bound_texture[0];
+        if (g.texture_2d_enabled_unit[0] && bt0 > 0 && bt0 < NOVA_MAX_TEXTURES &&
+            g.textures[bt0].allocated && g.textures[bt0].is_cube)
+            cube0 = 1;
+    }
+
+    int npot_scaled = (npot_su != 1.0f) || (npot_sv != 1.0f);
+    if (npot_su != g.npot_su0 || npot_sv != g.npot_sv0) {
+        g.npot_su0 = npot_su;
+        g.npot_sv0 = npot_sv;
+        g.matrices_dirty = 1;
+        g.tex_mtx_dirty = 1;
+    }
+
     int desired;
     if (g.clipspace_mode_enabled && g.shader_clipspace_dvlb) {
         desired = NOVA_SHADER_CLIPSPACE;
+    } else if (cube0 && g.shader_cube_dvlb) {
+        desired = NOVA_SHADER_CUBE;
     } else if (lit) {
         desired = NOVA_SHADER_LIGHTING;
-    } else if (!vertex_fog_needed && g.tex_mtx_is_identity && g.shader_basic_dvlb) {
+    } else if (!vertex_fog_needed && g.tex_mtx_is_identity && !npot_scaled && g.shader_basic_dvlb) {
         desired = NOVA_SHADER_BASIC;
     } else if (!vertex_fog_needed && g.shader_texmtx_dvlb) {
         desired = NOVA_SHADER_TEXMTX;
@@ -1202,6 +1473,7 @@ void apply_gpu_state(void) {
         switch (desired) {
             case NOVA_SHADER_CLIPSPACE: C3D_BindProgram(&g.shader_clipspace_program); break;
             case NOVA_SHADER_LIGHTING:  C3D_BindProgram(&g.shader_lighting_program);  break;
+            case NOVA_SHADER_CUBE:      C3D_BindProgram(&g.shader_cube_program);      break;
             case NOVA_SHADER_BASIC:     C3D_BindProgram(&g.shader_basic_program);     break;
             case NOVA_SHADER_TEXMTX:    C3D_BindProgram(&g.shader_texmtx_program);    break;
             default:                    C3D_BindProgram(&g.shader_program);           break;
@@ -1275,6 +1547,13 @@ void apply_gpu_state(void) {
                         C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g.uLoc_mvp_basic, &g.mvp_combined);
                 }
                 break;
+            case NOVA_SHADER_CUBE:
+                if (need_proj_rebuild || g.mv_dirty) {
+                    Mtx_Multiply(&g.mvp_combined, &final_proj, &g.mv_stack[g.mv_sp]);
+                    if (g.uLoc_mvp_cube >= 0)
+                        C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g.uLoc_mvp_cube, &g.mvp_combined);
+                }
+                break;
             case NOVA_SHADER_TEXMTX:
                 if (need_proj_rebuild || g.mv_dirty) {
                     Mtx_Multiply(&g.mvp_combined, &final_proj, &g.mv_stack[g.mv_sp]);
@@ -1282,7 +1561,7 @@ void apply_gpu_state(void) {
                         C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g.uLoc_mvp_texmtx, &g.mvp_combined);
                 }
                 if (g.uLoc_texmtx_texmtx >= 0 && g.tex_mtx_dirty)
-                    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g.uLoc_texmtx_texmtx, &g.tex_stack[g.tex_sp]);
+                    upload_texmtx_npot(g.uLoc_texmtx_texmtx);
                 break;
             case NOVA_SHADER_LIGHTING:
                 if (need_proj_rebuild && g.uLoc_projection_lighting >= 0) {
@@ -1300,10 +1579,18 @@ void apply_gpu_state(void) {
                 if (g.uLoc_modelview >= 0 && g.mv_dirty)
                     C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g.uLoc_modelview, &g.mv_stack[g.mv_sp]);
                 if (g.uLoc_texmtx >= 0 && g.tex_mtx_dirty)
-                    C3D_FVUnifMtx4x4(GPU_VERTEX_SHADER, g.uLoc_texmtx, &g.tex_stack[g.tex_sp]);
+                    upload_texmtx_npot(g.uLoc_texmtx);
                 break;
         }
         (void)uploaded_proj_this_call;
+        /* The GL_EXP/GL_EXP2 fog LUT is built from the projection's near/far
+         * clip planes (nova_fog_proj_planes), so a projection change
+         * invalidates it — otherwise a scene that swaps between its world
+         * frustum and a HUD/ortho matrix keeps shading fog with the old
+         * frustum's depth mapping. Flag before the dirty bits are cleared. */
+        if (g.proj_dirty && g.fog_enabled &&
+            (g.fog_mode == GL_EXP || g.fog_mode == GL_EXP2))
+            g.fog_dirty = 1;
         g.matrices_dirty = 0;
         g.proj_dirty = g.mv_dirty = g.tex_mtx_dirty = 0;
     }
@@ -1338,8 +1625,15 @@ void apply_gpu_state(void) {
          * with depths the late test then discards. Keep early-Z off there. */
         int func_ok = (g.depth_func == GL_LESS || g.depth_func == GL_LEQUAL ||
                        g.depth_func == GL_GREATER || g.depth_func == GL_GEQUAL);
+        /* Main-target only: the on-chip early-depth buffer is ONE global chip
+         * resource sized/positioned for the screen target. An RTT pass (local
+         * map, character preview) drawing with early-Z on poisons it with the
+         * FBO's depths — the main scene then gets fragments wrongly rejected
+         * in patches ("holes in the walls"), real hardware only because Citra
+         * doesn't model the early-depth unit at all. */
         int want_early_z = g.early_z_allowed && g.depth_test_enabled && func_ok &&
-                           !g.alpha_test_enabled && !g.blend_enabled;
+                           !g.alpha_test_enabled && !g.blend_enabled &&
+                           g.bound_fbo == 0;
         C3D_EarlyDepthTest(want_early_z, g.gpu_early_depth_func, 0);
     }
 
@@ -1389,7 +1683,7 @@ void apply_gpu_state(void) {
 
     if (g.state_dirty_bits & NOVA_DIRTY_SCISSOR) {
         if (g.scissor_test_enabled) {
-            apply_scissor_box();
+            nova_apply_scissor_box();
         } else {
             C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0);
         }
@@ -1436,19 +1730,32 @@ void apply_gpu_state(void) {
 #else
         if (g.fog_enabled && (g.fog_mode == GL_EXP || g.fog_mode == GL_EXP2)) {
 #endif
+            /* citro3d's FogLut_Exp evaluates exp(-(density*z)^gradient), where z
+             * comes from FogLut_CalcZ(depth, near, far) = far*near /
+             * (depth*(far-near)+near) — the INVERSE PERSPECTIVE mapping from a
+             * normalized depth-buffer value back to eye-space distance. So its
+             * `near`/`far` are the PROJECTION clip planes, not GL_FOG_START /
+             * GL_FOG_END (which the spec uses only for GL_LINEAR fog and which
+             * are ignored by GL_EXP/GL_EXP2 entirely). Feeding fog start/end
+             * there reconstructed a completely wrong distance whenever they
+             * differed from the frustum, which is the normal case.
+             *
+             * And GL_EXP2 is f = exp(-(density*z)^2): with gradient 2 the
+             * density must be passed AS IS — pre-squaring it computed
+             * exp(-(d^2*z)^2) = exp(-d^4*z^2), i.e. fog that thickened with the
+             * fourth power of density instead of the second. */
+            float lut_near, lut_far;
+            nova_fog_proj_planes(&lut_near, &lut_far);
             static GLenum s_lut_mode = 0;
-            static float s_lut_density = -1.0f, s_lut_start = 0.0f, s_lut_end = 0.0f;
+            static float s_lut_density = -1.0f, s_lut_near = 0.0f, s_lut_far = 0.0f;
             if (s_lut_mode != g.fog_mode || s_lut_density != g.fog_density ||
-                s_lut_start != g.fog_start || s_lut_end != g.fog_end) {
-                if (g.fog_mode == GL_EXP) {
-                    FogLut_Exp(&g.fog_lut, g.fog_density, 1.0f, g.fog_start, g.fog_end);
-                } else {
-                    FogLut_Exp(&g.fog_lut, g.fog_density * g.fog_density, 2.0f, g.fog_start, g.fog_end);
-                }
+                s_lut_near != lut_near || s_lut_far != lut_far) {
+                FogLut_Exp(&g.fog_lut, g.fog_density,
+                           (g.fog_mode == GL_EXP) ? 1.0f : 2.0f, lut_near, lut_far);
                 s_lut_mode = g.fog_mode;
                 s_lut_density = g.fog_density;
-                s_lut_start = g.fog_start;
-                s_lut_end = g.fog_end;
+                s_lut_near = lut_near;
+                s_lut_far = lut_far;
             }
             C3D_FogGasMode(GPU_FOG, GPU_PLAIN_DENSITY, false);
             u32 col = ((u32)(clampf(g.fog_color[0], 0, 1) * 255) << 0)
@@ -1466,7 +1773,41 @@ void apply_gpu_state(void) {
     /* --- 5. Texture Environment (TEV) Compiler ---------------------------- */
     int current_tex_state = 0;
     for (int i = 0; i < 3; i++) {
-        if (g.texture_2d_enabled_unit[i] && g.bound_texture[i] > 0) current_tex_state |= (1 << i);
+        /* A unit only counts as textured when its bound slot actually has
+         * storage. A slot whose (re)load failed under memory pressure has
+         * allocated==0 — the bind below would be skipped and the TEV would
+         * keep sampling whatever texture the unit held from the PREVIOUS
+         * draw (often an 8x8 solid stub): the "flat grey wall / brown
+         * bridge" artifact. Falling back to the untextured TEV chain shows
+         * the honest vertex colour until the self-heal retry restores the
+         * texture (nova_texcache_retry_tick). */
+        GLuint bt = g.bound_texture[i];
+        if (g.texture_2d_enabled_unit[i] && bt > 0 && bt < NOVA_MAX_TEXTURES
+            && g.textures[bt].allocated) {
+            /* Units with their OWN client texcoord array (a second UV set —
+             * Irrlicht lightmaps) cannot be sampled honestly: the vertex
+             * shaders emit one texcoord for every sampler, so this unit
+             * would read garbage through unit-0 UVs. Drop its stage — the
+             * draw keeps the base texture instead of shimmering trash.
+             * (Proper texcoord1 support in the shaders lifts this.) */
+            if (i > 0 && g.va_texcoord_aux[i - 1].enabled)
+                continue;
+            /* PICA can only sample a cube map on unit 0 — C3D_TexBind silently
+             * ignores a non-2D texture on units 1/2 (citro3d texture.c), which
+             * would leave whatever that unit held from the PREVIOUS draw bound
+             * and sampled. Drop the stage instead of showing a stale texture.
+             * (The cube shader also only emits one texcoord set, so unit 1+
+             * could not address it anyway.) */
+            if (i > 0 && g.textures[bt].is_cube)
+                continue;
+            current_tex_state |= (1 << i);
+            /* Fold the base-format rule into the state key: re-binding from a
+             * colour texture to a GL_ALPHA one (or back) on the same unit must
+             * re-emit the chain — the RGB half of the stage differs (see the
+             * alpha_only override below). */
+            if (g.textures[bt].alpha_only)
+                current_tex_state |= (1 << (3 + i));
+        }
     }
 
     /* The TEV base-colour source depends on lighting_active (vertex colour vs
@@ -1476,6 +1817,28 @@ void apply_gpu_state(void) {
         g.tev_dirty = 1;
         s_last_lighting_active = g.lighting_active;
     }
+
+#ifdef NOVAGL_DRAW_DIAG
+    /* TEMP DIAG: one line per state application — who draws with what.
+     * Piggybacks on the texture log file (novaSetTextureLogPath). */
+    {
+        extern void nova_texlog_printf(const char *fmt, ...);
+        nova_texlog_printf(
+            "DR f=%u ts=%X u0=%u(e%d m%X) u1=%u(e%d m%X a%d) u2=%u(e%d m%X a%d) "
+            "bl=%d(%X,%X) dp=%d/%X dm=%d at=%d(%X) lit=%d cm=%d%d%d%d\n",
+            (unsigned) g.frame_index, (unsigned) current_tex_state,
+            g.bound_texture[0], g.texture_2d_enabled_unit[0], (unsigned) g.tex_env_mode[0],
+            g.bound_texture[1], g.texture_2d_enabled_unit[1], (unsigned) g.tex_env_mode[1],
+            g.va_texcoord_aux[0].enabled,
+            g.bound_texture[2], g.texture_2d_enabled_unit[2], (unsigned) g.tex_env_mode[2],
+            g.va_texcoord_aux[1].enabled,
+            g.blend_enabled, (unsigned) g.blend_src, (unsigned) g.blend_dst,
+            g.depth_test_enabled, (unsigned) g.depth_func, g.depth_mask,
+            g.alpha_test_enabled, (unsigned) g.alpha_func,
+            g.lighting_active,
+            g.color_mask_r, g.color_mask_g, g.color_mask_b, g.color_mask_a);
+    }
+#endif
 
     if (g.tev_dirty || g.last_tex_state != current_tex_state) {
 
@@ -1545,11 +1908,30 @@ void apply_gpu_state(void) {
             uint32_t s1_a = (tc->src_a[1]   == 0xFF) ? prev_src : tc->src_a[1];
             uint32_t s2_a = (tc->src_a[2]   == 0xFF) ? prev_src : tc->src_a[2];
 
+            uint32_t src_rgb  = s0_r | (s1_r << 4) | (s2_r << 8);
+            uint32_t op_all   = tc->op;
+            uint32_t func_rgb = tc->func & 0xFFFF;
+
+            /* GLES1.1 base-format rule: an ALPHA-format texture has no RGB —
+             * in every fixed env mode the incoming colour passes through
+             * (Cv = Cp), only alpha combines with the texture. PICA samples
+             * A8 RGB as 0 (black fonts/UI otherwise), so drop the texture
+             * from the RGB half and REPLACE with the previous colour.
+             * GL_COMBINE keeps the compiled config: the spec defines the
+             * texture's RGB there as exactly 0, which A8 provides. */
+            GLuint bt = g.bound_texture[unit];
+            if (bt && bt < NOVA_MAX_TEXTURES && g.textures[bt].alpha_only &&
+                g.tex_env_mode[unit] != GL_COMBINE) {
+                src_rgb  = prev_src | (prev_src << 4) | (prev_src << 8);
+                func_rgb = GPU_REPLACE;
+                op_all  &= ~0xFFFu; /* RGB operands -> SRC_COLOR */
+            }
+
             // Map into citro3d's C3D_TexEnv fields
-            env->srcRgb     = s0_r | (s1_r << 4) | (s2_r << 8);
+            env->srcRgb     = src_rgb;
             env->srcAlpha   = s0_a | (s1_a << 4) | (s2_a << 8);
-            env->opAll      = tc->op;
-            env->funcRgb    = tc->func & 0xFFFF;
+            env->opAll      = op_all;
+            env->funcRgb    = func_rgb;
             env->funcAlpha  = tc->func >> 16;
             env->scaleRgb   = tc->scale & 0xF;
             env->scaleAlpha = tc->scale >> 4;
@@ -1617,11 +1999,30 @@ tev_done:;
     // переустанавливался. Также сбрасывается из nova_invalidate_state_cache().
     for (int unit = 0; unit < 3; unit++) {
         if ((current_tex_state & (1 << unit)) && g.bound_texture[unit] < NOVA_MAX_TEXTURES) {
+            TexSlot *slot = &g.textures[g.bound_texture[unit]];
+            /* LRU touch: this draw actually SAMPLES the texture. Also the
+             * lazy-reload point — an evicted texture streams back in from the
+             * .nsw cache right here (mid-frame-safe, same loader OSG uses).
+             * The restore re-creates storage, so the bind below re-emits
+             * (nova_invalidate_tex_bind cleared the skip cache at evict). */
+            slot->last_used_frame = (uint32_t) g.frame_index;
+            if (slot->evicted)
+                nova_tex_ensure_resident(g.bound_texture[unit]);
             if (s_last_tex_bound[unit] != g.bound_texture[unit]) {
-                TexSlot *slot = &g.textures[g.bound_texture[unit]];
                 if (slot->allocated) {
                     C3D_TexBind(unit, &slot->tex);
                     s_last_tex_bound[unit] = g.bound_texture[unit];
+                } else {
+                    /* Storage not resident (restore failed / upload OOM):
+                     * bind the white fallback. Leaving the unit alone samples
+                     * whatever was bound LAST — the "one texture stretched
+                     * over the entire world" artifact. Sentinel keeps the
+                     * skip-cache from treating this as a real bind. */
+                    C3D_Tex *mt = nova_missing_texture();
+                    if (mt) {
+                        C3D_TexBind(unit, mt);
+                        s_last_tex_bound[unit] = 0xFFFFFFFEu;
+                    }
                 }
             }
         } else {
@@ -1649,6 +2050,7 @@ tev_done:;
                           : g.app_screen_tex_id;
         if (ctex > 0 && ctex < NOVA_MAX_TEXTURES) {
             g.textures[ctex].written_pending_split = 1;
+            g.textures[ctex].disk_src = NOVA_TEX_DISK_NONE; /* GPU write diverges from disk copy */
         }
     }
 }
@@ -1661,6 +2063,18 @@ void nova_setup_attr_info(int pos_elements) {
     AttrInfo_AddLoader(&g.attr_info, 2, GPU_UNSIGNED_BYTE, 4);
     C3D_SetAttrInfo(&g.attr_info);
     s_attr_pos_elements = pos_elements;
+}
+
+/* Cube layout: pos(3f) + texcoord(3f) + colour(4ub) = 28 bytes. Same total as
+ * the clipspace layout but a different arrangement, hence its own cache key. */
+void nova_setup_attr_info_cube(void) {
+    if (s_attr_pos_elements == -5) return;
+    AttrInfo_Init(&g.attr_info);
+    AttrInfo_AddLoader(&g.attr_info, 0, GPU_FLOAT, 3);          /* v0 position  */
+    AttrInfo_AddLoader(&g.attr_info, 1, GPU_FLOAT, 3);          /* v1 (s,t,r)   */
+    AttrInfo_AddLoader(&g.attr_info, 2, GPU_UNSIGNED_BYTE, 4);  /* v2 colour    */
+    C3D_SetAttrInfo(&g.attr_info);
+    s_attr_pos_elements = -5;
 }
 
 void nova_setup_buf_info(void *base, int stride) {
@@ -1996,9 +2410,36 @@ void cleanup_vbo_stream(void) {
 #endif
 }
 
+/* Build the shared GL_QUADS index buffer on first use (192KB linear). Eagerly
+ * allocating it at init taxed every GLES-only port that never draws quads.
+ * 16384 quads is the u16-index ceiling (base 16383*4+3 = 65535). */
+static void nova_ensure_quad_indices(void) {
+    if (g.static_quad_indices) return;
+    int quads = 16384;
+    uint16_t *buf = (uint16_t *) linearAlloc((size_t) quads * 6 * sizeof(uint16_t));
+    if (!buf) {
+        nova_emergency_reclaim();
+        buf = (uint16_t *) linearAlloc((size_t) quads * 6 * sizeof(uint16_t));
+        if (!buf) return;
+    }
+    for (int q = 0; q < quads; q++) {
+        uint16_t base = (uint16_t) (q * 4);
+        buf[q * 6 + 0] = base + 0;
+        buf[q * 6 + 1] = base + 1;
+        buf[q * 6 + 2] = base + 2;
+        buf[q * 6 + 3] = base + 0;
+        buf[q * 6 + 4] = base + 2;
+        buf[q * 6 + 5] = base + 3;
+    }
+    GSPGPU_FlushDataCache(buf, (u32) (quads * 6 * sizeof(uint16_t)));
+    g.static_quad_indices = buf;
+    g.static_quad_count = quads;
+}
+
 void draw_emulated_quads(int count) {
     int num_quads = count / 4;
 
+    nova_ensure_quad_indices();
     if (!g.static_quad_indices) return;
 
     /* The shared static_quad_indices buffer is 0-based (it indexes vertices

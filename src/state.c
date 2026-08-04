@@ -133,9 +133,91 @@
 #define GL_FRAMEBUFFER_BINDING 0x8CA6
 #endif
 
+#ifndef GL_ALIASED_POINT_SIZE_RANGE
+#define GL_ALIASED_POINT_SIZE_RANGE 0x846D
+#endif
+#ifndef GL_POINT_SIZE
+#define GL_POINT_SIZE 0x0B11
+#endif
+/* GLES2 query tokens the DMP CTR driver answers (getvalue.c) but NovaGL.h
+ * doesn't expose yet. Values fixed by the spec. */
+#ifndef GL_IMPLEMENTATION_COLOR_READ_TYPE
+#define GL_IMPLEMENTATION_COLOR_READ_TYPE   0x8B9A
+#endif
+#ifndef GL_IMPLEMENTATION_COLOR_READ_FORMAT
+#define GL_IMPLEMENTATION_COLOR_READ_FORMAT 0x8B9B
+#endif
+#ifndef GL_MAX_RENDERBUFFER_SIZE
+#define GL_MAX_RENDERBUFFER_SIZE 0x84E8
+#endif
+#ifndef GL_BLEND_DST_RGB
+#define GL_BLEND_DST_RGB 0x80C8
+#endif
+#ifndef GL_BLEND_SRC_RGB
+#define GL_BLEND_SRC_RGB 0x80C9
+#endif
+#ifndef GL_STENCIL_FAIL
+#define GL_STENCIL_FAIL 0x0B94
+#endif
+#ifndef GL_STENCIL_PASS_DEPTH_FAIL
+#define GL_STENCIL_PASS_DEPTH_FAIL 0x0B95
+#endif
+#ifndef GL_STENCIL_PASS_DEPTH_PASS
+#define GL_STENCIL_PASS_DEPTH_PASS 0x0B96
+#endif
+#ifndef GL_LOGIC_OP_MODE
+#define GL_LOGIC_OP_MODE 0x0BF0
+#endif
+#ifndef GL_COLOR_MATERIAL_FACE
+#define GL_COLOR_MATERIAL_FACE 0x0B55
+#endif
+#ifndef GL_COLOR_MATERIAL_PARAMETER
+#define GL_COLOR_MATERIAL_PARAMETER 0x0B56
+#endif
+#ifndef GL_VERTEX_ARRAY_BINDING
+#define GL_VERTEX_ARRAY_BINDING 0x85B5
+#endif
+#ifndef GL_RENDERBUFFER_BINDING
+#define GL_RENDERBUFFER_BINDING 0x8CA7
+#endif
+
 /* Defined in raster.c so it can be shared between glStencilFunc and the
  * GL_STENCIL_TEST enable/disable hook below. */
 GPU_TESTFUNC stencil_func_to_gpu(GLenum f);
+
+/* How many components glGet*v writes for `pname`.
+ *
+ * This is NOT cosmetic: glGetFloatv used to forward every unrecognized pname to
+ * glGetIntegerv and then copy FOUR floats back into the caller's buffer. A
+ * perfectly ordinary `GLfloat v; glGetFloatv(GL_MAX_TEXTURE_SIZE, &v);` therefore
+ * wrote 12 bytes past a single-float object — silent stack/heap corruption on
+ * every such query. Every glGet* entry point now sizes its writes with this. */
+static int nova_get_components(GLenum pname) {
+    switch (pname) {
+        case GL_MODELVIEW_MATRIX:
+        case GL_PROJECTION_MATRIX:
+        case GL_TEXTURE_MATRIX:
+            return 16;
+        case GL_COMPRESSED_TEXTURE_FORMATS:
+            return 5;
+        case GL_VIEWPORT:
+        case GL_SCISSOR_BOX:
+        case GL_COLOR_CLEAR_VALUE:
+        case GL_CURRENT_COLOR:
+        case GL_FOG_COLOR:
+        case GL_BLEND_COLOR:
+        case 0x0C23 /*GL_COLOR_WRITEMASK*/:
+            return 4;
+        case GL_DEPTH_RANGE:
+        case GL_MAX_VIEWPORT_DIMS:
+        case GL_ALIASED_LINE_WIDTH_RANGE:
+        case GL_SMOOTH_LINE_WIDTH_RANGE: /* == GL_LINE_WIDTH_RANGE */
+        case GL_ALIASED_POINT_SIZE_RANGE:
+            return 2;
+        default:
+            return 1;
+    }
+}
 
 /* Enable-caps that are VALID GL/GLES enumerants but that NovaGL doesn't act on
  * (PICA has no equivalent, or they're simply unimplemented). glEnable/glDisable
@@ -173,7 +255,6 @@ static int cap_known_unimpl(GLenum cap) {
         case GL_SAMPLE_COVERAGE:
         case GL_NORMALIZE:
         case GL_RESCALE_NORMAL:
-        case GL_COLOR_MATERIAL:
         case GL_POINT_SMOOTH:
         case GL_POINT_SPRITE:
         case GL_POLYGON_SMOOTH:
@@ -245,13 +326,25 @@ void glEnable(GLenum cap) {
         case GL_LIGHTING:
             if (!g.lighting_enabled) { g.lighting_enabled = 1; g.light_dirty = 1; }
             break;
+        case GL_COLOR_MATERIAL:
+            if (!g.color_material_enabled) { g.color_material_enabled = 1; g.light_dirty = 1; }
+            break;
         case GL_LIGHT0: case GL_LIGHT1: case GL_LIGHT2: case GL_LIGHT3:
         case GL_LIGHT4: case GL_LIGHT5: case GL_LIGHT6: case GL_LIGHT7:
             if (!g.lights[cap - GL_LIGHT0].enabled) { g.lights[cap - GL_LIGHT0].enabled = 1; g.light_dirty = 1; }
             break;
         case GL_VERTEX_ARRAY: g.va_vertex.enabled = 1; break;
         case GL_COLOR_ARRAY: g.va_color.enabled = 1; break;
-        case GL_TEXTURE_COORD_ARRAY: g.va_texcoord.enabled = 1; break;
+        case GL_TEXTURE_COORD_ARRAY:
+            /* Scoped to the CLIENT active unit (see va_texcoord_aux). */
+            if (g.client_active_texture_unit > 0 &&
+                g.client_active_texture_unit < NOVA_MAX_TEXTURE_UNITS) {
+                g.va_texcoord_aux[g.client_active_texture_unit - 1].enabled = 1;
+                g.tev_dirty = 1; /* unit drop-rule input changed */
+            } else {
+                g.va_texcoord.enabled = 1;
+            }
+            break;
         case GL_NORMAL_ARRAY: g.va_normal.enabled = 1; break;
         default:
             /* Valid-but-unimplemented caps are accepted silently; only a
@@ -308,13 +401,24 @@ void glDisable(GLenum cap) {
         case GL_LIGHTING:
             if (g.lighting_enabled) { g.lighting_enabled = 0; g.light_dirty = 1; }
             break;
+        case GL_COLOR_MATERIAL:
+            if (g.color_material_enabled) { g.color_material_enabled = 0; g.light_dirty = 1; }
+            break;
         case GL_LIGHT0: case GL_LIGHT1: case GL_LIGHT2: case GL_LIGHT3:
         case GL_LIGHT4: case GL_LIGHT5: case GL_LIGHT6: case GL_LIGHT7:
             if (g.lights[cap - GL_LIGHT0].enabled) { g.lights[cap - GL_LIGHT0].enabled = 0; g.light_dirty = 1; }
             break;
         case GL_VERTEX_ARRAY: g.va_vertex.enabled = 0; break;
         case GL_COLOR_ARRAY: g.va_color.enabled = 0; break;
-        case GL_TEXTURE_COORD_ARRAY: g.va_texcoord.enabled = 0; break;
+        case GL_TEXTURE_COORD_ARRAY:
+            if (g.client_active_texture_unit > 0 &&
+                g.client_active_texture_unit < NOVA_MAX_TEXTURE_UNITS) {
+                g.va_texcoord_aux[g.client_active_texture_unit - 1].enabled = 0;
+                g.tev_dirty = 1; /* unit drop-rule input changed */
+            } else {
+                g.va_texcoord.enabled = 0;
+            }
+            break;
         case GL_NORMAL_ARRAY: g.va_normal.enabled = 0; break;
         default:
             if (!cap_known_unimpl(cap)) gl_set_error(GL_INVALID_ENUM);
@@ -338,12 +442,18 @@ GLboolean glIsEnabled(GLenum cap) {
         case GL_FOG: return g.fog_enabled;
         case GL_LINE_SMOOTH: return g.line_smooth_enabled ? GL_TRUE : GL_FALSE;
         case GL_LIGHTING: return g.lighting_enabled ? GL_TRUE : GL_FALSE;
+        case GL_COLOR_MATERIAL: return g.color_material_enabled ? GL_TRUE : GL_FALSE;
         case GL_LIGHT0: case GL_LIGHT1: case GL_LIGHT2: case GL_LIGHT3:
         case GL_LIGHT4: case GL_LIGHT5: case GL_LIGHT6: case GL_LIGHT7:
             return g.lights[cap - GL_LIGHT0].enabled ? GL_TRUE : GL_FALSE;
         case GL_VERTEX_ARRAY: return g.va_vertex.enabled ? GL_TRUE : GL_FALSE;
         case GL_COLOR_ARRAY: return g.va_color.enabled ? GL_TRUE : GL_FALSE;
-        case GL_TEXTURE_COORD_ARRAY: return g.va_texcoord.enabled ? GL_TRUE : GL_FALSE;
+        case GL_TEXTURE_COORD_ARRAY:
+            if (g.client_active_texture_unit > 0 &&
+                g.client_active_texture_unit < NOVA_MAX_TEXTURE_UNITS)
+                return g.va_texcoord_aux[g.client_active_texture_unit - 1].enabled
+                           ? GL_TRUE : GL_FALSE;
+            return g.va_texcoord.enabled ? GL_TRUE : GL_FALSE;
         case GL_NORMAL_ARRAY: return g.va_normal.enabled ? GL_TRUE : GL_FALSE;
         default:
             /* GL_DITHER defaults to enabled in GL; report it true. Other valid-
@@ -360,11 +470,20 @@ void glGetFloatv(GLenum pname, GLfloat *params) {
     switch (pname) {
         case GL_SMOOTH_LINE_WIDTH_RANGE: /* == GL_LINE_WIDTH_RANGE */
         case GL_ALIASED_LINE_WIDTH_RANGE:
+            /* Lines are CPU-expanded into screen-space quads, so any width in
+             * this range is genuinely rasterizable (glLineWidth clamps to it). */
             params[0] = 1.0f;
-            params[1] = 1.0f;
+            params[1] = 16.0f;
             return;
         case GL_LINE_WIDTH:
-            params[0] = 1.0f;
+            params[0] = g.line_width;
+            return;
+        case GL_POINT_SIZE:
+            params[0] = g.point_size;
+            return;
+        case GL_ALIASED_POINT_SIZE_RANGE:
+            /* Points are CPU-expanded into quads, so the whole range is real. */
+            params[0] = 1.0f; params[1] = 64.0f;
             return;
         case GL_CURRENT_COLOR:
             params[0] = g.cur_color[0];
@@ -409,13 +528,13 @@ void glGetFloatv(GLenum pname, GLfloat *params) {
     else {
         /* Fall through to the integer-state path so float queries of integer
          * pnames (a very common pattern: glGetFloatv(GL_VIEWPORT, ...)) work
-         * per spec instead of returning zeroes. */
-        GLint iv[4] = {0, 0, 0, 0};
+         * per spec instead of returning zeroes. Only as many components as the
+         * pname actually defines are written back — see nova_get_components. */
+        GLint iv[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        int n = nova_get_components(pname);
+        if (n > 8) n = 8;
         glGetIntegerv(pname, iv);
-        params[0] = (GLfloat) iv[0];
-        params[1] = (GLfloat) iv[1];
-        params[2] = (GLfloat) iv[2];
-        params[3] = (GLfloat) iv[3];
+        for (int i = 0; i < n; i++) params[i] = (GLfloat) iv[i];
         return;
     }
 
@@ -452,7 +571,13 @@ void glGetIntegerv(GLenum pname, GLint *params) {
         case 0x851C /* GL_MAX_CUBE_MAP_TEXTURE_SIZE */:
             params[0] = 1024; return;
         case 0x8869 /* GL_MAX_VERTEX_ATTRIBS */:
-            params[0] = 0; return; /* fixed-function: no generic attributes */
+            /* PICA200 has 16 attribute registers and the DMP CTR driver reports
+             * exactly that (defs.h MAX_VERTEX_ATTRIBS). Reporting 0 was actively
+             * harmful: engines validate `index < GL_MAX_VERTEX_ATTRIBS` before
+             * every glVertexAttribPointer/glEnableVertexAttribArray, so a 0 cap
+             * made them reject EVERY attribute — including the generic indices
+             * NovaGL does alias onto the fixed-function arrays (0/2/3/8). */
+            params[0] = 16; return;
         case 0x80E8 /* GL_MAX_ELEMENTS_VERTICES */:
         case 0x80E9 /* GL_MAX_ELEMENTS_INDICES */:
             params[0] = 65536; return;
@@ -501,21 +626,62 @@ void glGetIntegerv(GLenum pname, GLint *params) {
         case GL_SUBPIXEL_BITS: params[0] = 4; return;
         case GL_MAX_VIEWPORT_DIMS:
             params[0] = 1024; params[1] = 1024; return;
-        case GL_NUM_COMPRESSED_TEXTURE_FORMATS: params[0] = 1; return;
-        case GL_COMPRESSED_TEXTURE_FORMATS: params[0] = GL_ETC1_RGB8_OES; return;
+        /* ETC1 samples natively; the four PVRTC1 tokens go through the CPU
+         * decoder in pvrtc.c. SGX-flavoured Android data sets check this
+         * count per texture and silently skip uploads when their format is
+         * missing (untextured white models), so PVRTC must be advertised. */
+        case GL_NUM_COMPRESSED_TEXTURE_FORMATS: params[0] = 5; return;
+        case GL_COMPRESSED_TEXTURE_FORMATS:
+            params[0] = GL_ETC1_RGB8_OES;
+            params[1] = 0x8C00; /* GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG */
+            params[2] = 0x8C01; /* GL_COMPRESSED_RGB_PVRTC_2BPPV1_IMG */
+            params[3] = 0x8C02; /* GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG */
+            params[4] = 0x8C03; /* GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG */
+            return;
         case GL_SMOOTH_LINE_WIDTH_RANGE: /* == GL_LINE_WIDTH_RANGE */
         case GL_ALIASED_LINE_WIDTH_RANGE:
-            params[0] = 1; params[1] = 1; return;
-        case GL_LINE_WIDTH: params[0] = 1; return;
+            params[0] = 1; params[1] = 16; return;
+        case GL_LINE_WIDTH: params[0] = (GLint) (g.line_width + 0.5f); return;
+        case GL_POINT_SIZE: params[0] = (GLint) (g.point_size + 0.5f); return;
+        case GL_ALIASED_POINT_SIZE_RANGE: params[0] = 1; params[1] = 64; return;
         /* Separate-alpha blend factors + per-channel blend equations (the plain
          * GL_BLEND_SRC/DST above report only the colour factors). */
         case 0x80CB /*GL_BLEND_SRC_ALPHA*/: params[0] = (GLint) g.blend_src_alpha; return;
         case 0x80CA /*GL_BLEND_DST_ALPHA*/: params[0] = (GLint) g.blend_dst_alpha; return;
         case GL_BLEND_EQUATION_RGB:   params[0] = (GLint) g.blend_eq_rgb;   return; /* == GL_BLEND_EQUATION */
         case GL_BLEND_EQUATION_ALPHA: params[0] = (GLint) g.blend_eq_alpha; return;
+        /* Colour-valued state queried as integers is mapped onto the FULL signed
+         * int range, not truncated to 0/1. Formula lifted verbatim from the DMP
+         * CTR driver (utils.h UTL_FLOAT2INTCOL). */
+#define NOVA_F2INTCOL(x) ((GLint) ((((x) * 4294967295.0f) - 1.0f) * 0.5f))
         case GL_BLEND_COLOR:
-            params[0] = (GLint) g.blend_color[0]; params[1] = (GLint) g.blend_color[1];
-            params[2] = (GLint) g.blend_color[2]; params[3] = (GLint) g.blend_color[3]; return;
+            for (int i = 0; i < 4; i++) params[i] = NOVA_F2INTCOL(g.blend_color[i]);
+            return;
+        case GL_COLOR_CLEAR_VALUE:
+            params[0] = NOVA_F2INTCOL(g.clear_r); params[1] = NOVA_F2INTCOL(g.clear_g);
+            params[2] = NOVA_F2INTCOL(g.clear_b); params[3] = NOVA_F2INTCOL(g.clear_a);
+            return;
+#undef NOVA_F2INTCOL
+        case GL_COLOR_MATERIAL_FACE:      params[0] = (GLint) g.color_material_face; return;
+        case GL_COLOR_MATERIAL_PARAMETER: params[0] = (GLint) g.color_material_mode; return;
+        case GL_VERTEX_ARRAY_BINDING: params[0] = (GLint) g.bound_vao; return;
+        case GL_RENDERBUFFER_BINDING: params[0] = 0; return;
+        /* GLES2 core queries the DMP driver answers and NovaGL simply lacked.
+         * Engines call these to size the glReadPixels destination buffer; an
+         * unanswered query left them reading 0 and allocating nothing. */
+        case GL_IMPLEMENTATION_COLOR_READ_TYPE:   params[0] = GL_UNSIGNED_BYTE; return;
+        case GL_IMPLEMENTATION_COLOR_READ_FORMAT: params[0] = GL_RGBA; return;
+        case GL_MAX_RENDERBUFFER_SIZE:            params[0] = 1024; return;
+        /* GLES2 spellings of the blend-factor queries (the GL_BLEND_SRC/_DST
+         * above are the ES1 names). DMP answers all four. */
+        case GL_BLEND_SRC_RGB: params[0] = (GLint) g.blend_src; return;
+        case GL_BLEND_DST_RGB: params[0] = (GLint) g.blend_dst; return;
+        case GL_STENCIL_FAIL:             params[0] = (GLint) g.stencil_op_fail;  return;
+        case GL_STENCIL_PASS_DEPTH_FAIL:  params[0] = (GLint) g.stencil_op_zfail; return;
+        case GL_STENCIL_PASS_DEPTH_PASS:  params[0] = (GLint) g.stencil_op_zpass; return;
+        case GL_LOGIC_OP_MODE:            params[0] = (GLint) g.logic_op;         return;
+        case GL_TEXTURE_BINDING_CUBE_MAP:
+            params[0] = (GLint) g.bound_texture[g.active_texture_unit]; return;
         case 0x0C23 /*GL_COLOR_WRITEMASK*/:
             params[0] = g.color_mask_r ? 1 : 0; params[1] = g.color_mask_g ? 1 : 0;
             params[2] = g.color_mask_b ? 1 : 0; params[3] = g.color_mask_a ? 1 : 0; return;
@@ -523,7 +689,7 @@ void glGetIntegerv(GLenum pname, GLint *params) {
         case GL_DEPTH_TEST: case GL_BLEND: case GL_CULL_FACE: case GL_SCISSOR_TEST:
         case GL_STENCIL_TEST: case GL_ALPHA_TEST: case GL_FOG: case GL_LIGHTING:
         case GL_TEXTURE_2D: case GL_DITHER: case GL_POLYGON_OFFSET_FILL:
-        case GL_COLOR_LOGIC_OP: case GL_LINE_SMOOTH:
+        case GL_COLOR_LOGIC_OP: case GL_LINE_SMOOTH: case GL_COLOR_MATERIAL:
         case GL_LIGHT0: case GL_LIGHT1: case GL_LIGHT2: case GL_LIGHT3:
         case GL_LIGHT4: case GL_LIGHT5: case GL_LIGHT6: case GL_LIGHT7:
             params[0] = glIsEnabled(pname) ? 1 : 0; return;
@@ -535,6 +701,53 @@ void glGetIntegerv(GLenum pname, GLint *params) {
             params[0] = 0;
             return;
     }
+}
+
+/* glGetBooleanv was simply MISSING — a core entry point in every GL/GLES
+ * profile. Apps that queried boolean state (GL_DEPTH_WRITEMASK, GL_COLOR_
+ * WRITEMASK, any enable bit) either failed to link or bound a null symbol
+ * through the GLAD/dlsym shim. Per spec a non-zero numeric value reads back as
+ * GL_TRUE, so the integer path below is the correct source of truth. */
+void glGetBooleanv(GLenum pname, GLboolean *params) {
+    if (!params) return;
+
+    switch (pname) {
+        case 0x0C23 /*GL_COLOR_WRITEMASK*/:
+            params[0] = g.color_mask_r; params[1] = g.color_mask_g;
+            params[2] = g.color_mask_b; params[3] = g.color_mask_a;
+            return;
+        case GL_DEPTH_WRITEMASK:
+            params[0] = g.depth_mask ? GL_TRUE : GL_FALSE;
+            return;
+        /* Float-valued state: non-zero -> GL_TRUE (spec §6.1.2). */
+        case GL_CURRENT_COLOR:
+        case GL_COLOR_CLEAR_VALUE:
+        case GL_FOG_COLOR:
+        case GL_BLEND_COLOR:
+        case GL_DEPTH_RANGE:
+        case GL_DEPTH_CLEAR_VALUE:
+        case GL_MODELVIEW_MATRIX:
+        case GL_PROJECTION_MATRIX:
+        case GL_TEXTURE_MATRIX:
+        case GL_POLYGON_OFFSET_FACTOR:
+        case GL_POLYGON_OFFSET_UNITS:
+        case GL_ALPHA_TEST_REF:
+        case GL_FOG_DENSITY: case GL_FOG_START: case GL_FOG_END: {
+            GLfloat fv[16] = {0};
+            int n = nova_get_components(pname);
+            if (n > 16) n = 16;
+            glGetFloatv(pname, fv);
+            for (int i = 0; i < n; i++) params[i] = fv[i] != 0.0f ? GL_TRUE : GL_FALSE;
+            return;
+        }
+        default: break;
+    }
+
+    GLint iv[8] = {0};
+    int n = nova_get_components(pname);
+    if (n > 8) n = 8;
+    glGetIntegerv(pname, iv);
+    for (int i = 0; i < n; i++) params[i] = iv[i] ? GL_TRUE : GL_FALSE;
 }
 
 const GLubyte *glGetString(GLenum name) {
@@ -551,8 +764,37 @@ const GLubyte *glGetString(GLenum name) {
          * ALSO accepted now (tex_image_manual_mip), covering images that ship
          * their own chains. GL_EXT_texture_lod_bias: GL_TEXTURE_LOD_BIAS is a
          * real per-texture PICA register (see apply_slot_params_to_tex). */
-        return (const GLubyte *) "GL_ARB_vertex_buffer_object GL_OES_vertex_buffer_object "
-                                 "GL_OES_matrix_palette GL_SGIS_generate_mipmap GL_EXT_texture_lod_bias";
+        /* NOVAGL_NO_COMPRESSED_EXTS: hide the compressed-texture extensions so
+         * engines that PREFER their pre-compressed variants (Gameloft ships
+         * .pf/PVR next to .tga and picks by extension string) fall back to the
+         * plain uncompressed files — diagnostic / workaround knob while the
+         * PVRTC + manual-mip combination is under suspicion. */
+        /* Extensions whose feature NovaGL actually implements. The framebuffer-
+         * object and read-format names are advertised by the DMP CTR driver too
+         * (stringinfo.c) — NovaGL has had working FBOs and glReadPixels all
+         * along but never named them, so engines that gate render-to-texture on
+         * the extension string silently took their no-FBO fallback path. The
+         * blend/stencil/mapbuffer names cover real PICA hardware paths
+         * (C3D_AlphaBlend separate factors + equations, GPU_STENCIL_*_WRAP,
+         * linear-memory buffer mapping) and VAO covers src/vertex_array.c. */
+#define NOVA_EXT_COMMON \
+    "GL_ARB_vertex_buffer_object GL_OES_vertex_buffer_object " \
+    "GL_OES_mapbuffer GL_OES_element_index_uint " \
+    "GL_OES_framebuffer_object GL_EXT_framebuffer_object GL_OES_read_format " \
+    "GL_OES_depth24 GL_OES_packed_depth_stencil GL_OES_stencil_wrap " \
+    "GL_OES_blend_func_separate GL_OES_blend_equation_separate GL_OES_blend_subtract " \
+    "GL_EXT_blend_minmax GL_EXT_blend_color GL_EXT_bgra " \
+    "GL_ARB_multitexture GL_ARB_texture_env_combine GL_EXT_texture_env_combine " \
+    "GL_ARB_texture_env_dot3 GL_ARB_vertex_array_object GL_OES_vertex_array_object " \
+    "GL_OES_matrix_palette GL_SGIS_generate_mipmap GL_EXT_texture_lod_bias"
+#ifdef NOVAGL_NO_COMPRESSED_EXTS
+        return (const GLubyte *) NOVA_EXT_COMMON;
+#else
+        return (const GLubyte *) NOVA_EXT_COMMON
+                                 " GL_IMG_texture_compression_pvrtc"
+                                 " GL_OES_compressed_ETC1_RGB8_texture";
+#endif
+#undef NOVA_EXT_COMMON
     /* Spec: an unaccepted name is GL_INVALID_ENUM and the return value is NULL
      * (not an empty string — callers strlen/strstr the result). */
     gl_set_error(GL_INVALID_ENUM);
@@ -603,6 +845,7 @@ typedef struct {
     /* enables */
     int depth_test, blend, alpha_test, cull_face, scissor_test, fog, stencil_test,
         lighting, color_logic_op, polygon_offset_fill, line_smooth;
+    int color_material; GLenum color_material_face, color_material_mode;
     int texture_2d_units[3];
     int lights_enabled[NOVA_MAX_LIGHTS];
     /* depth */
@@ -645,6 +888,8 @@ void glPushAttrib(GLbitfield mask) {
     s->alpha_test = g.alpha_test_enabled; s->cull_face = g.cull_face_enabled;
     s->scissor_test = g.scissor_test_enabled; s->fog = g.fog_enabled;
     s->stencil_test = g.stencil_test_enabled; s->lighting = g.lighting_enabled;
+    s->color_material = g.color_material_enabled;
+    s->color_material_face = g.color_material_face; s->color_material_mode = g.color_material_mode;
     s->color_logic_op = g.color_logic_op_enabled;
     s->polygon_offset_fill = g.polygon_offset_fill_enabled; s->line_smooth = g.line_smooth_enabled;
     for (int u = 0; u < 3; u++) s->texture_2d_units[u] = g.texture_2d_enabled_unit[u];
@@ -691,6 +936,7 @@ void glPopAttrib(void) {
         g.alpha_test_enabled = s->alpha_test; g.cull_face_enabled = s->cull_face;
         g.scissor_test_enabled = s->scissor_test; g.fog_enabled = s->fog;
         g.stencil_test_enabled = s->stencil_test; g.lighting_enabled = s->lighting;
+        g.color_material_enabled = s->color_material;
         g.color_logic_op_enabled = s->color_logic_op;
         g.polygon_offset_fill_enabled = s->polygon_offset_fill; g.line_smooth_enabled = s->line_smooth;
         for (int u = 0; u < 3; u++) g.texture_2d_enabled_unit[u] = s->texture_2d_units[u];
@@ -754,6 +1000,8 @@ void glPopAttrib(void) {
     }
     if (m & GL_LIGHTING_BIT) {
         g.lighting_enabled = s->lighting; g.shade_model = s->shade_model; g.mat_shininess = s->mat_shininess;
+        g.color_material_enabled = s->color_material;
+        g.color_material_face = s->color_material_face; g.color_material_mode = s->color_material_mode;
         for (int i = 0; i < 4; i++) { g.mat_ambient[i]=s->mat_ambient[i]; g.mat_diffuse[i]=s->mat_diffuse[i];
             g.mat_specular[i]=s->mat_specular[i]; g.mat_emission[i]=s->mat_emission[i];
             g.light_model_ambient[i]=s->light_model_ambient[i]; }
@@ -781,6 +1029,7 @@ void glPopAttrib(void) {
 
 typedef struct {
     int va_vertex_enabled, va_color_enabled, va_texcoord_enabled, va_normal_enabled;
+    int va_texcoord_aux_enabled[NOVA_MAX_TEXTURE_UNITS - 1];
 } ClientAttribState;
 
 static ClientAttribState client_attrib_stack[16];
@@ -794,6 +1043,8 @@ void glPushClientAttrib(GLbitfield mask) {
         s->va_color_enabled = g.va_color.enabled;
         s->va_texcoord_enabled = g.va_texcoord.enabled;
         s->va_normal_enabled = g.va_normal.enabled;
+        for (int i = 0; i < NOVA_MAX_TEXTURE_UNITS - 1; i++)
+            s->va_texcoord_aux_enabled[i] = g.va_texcoord_aux[i].enabled;
     }
 }
 
@@ -804,5 +1055,11 @@ void glPopClientAttrib(void) {
         g.va_color.enabled = s->va_color_enabled;
         g.va_texcoord.enabled = s->va_texcoord_enabled;
         g.va_normal.enabled = s->va_normal_enabled;
+        for (int i = 0; i < NOVA_MAX_TEXTURE_UNITS - 1; i++) {
+            if (g.va_texcoord_aux[i].enabled != s->va_texcoord_aux_enabled[i]) {
+                g.va_texcoord_aux[i].enabled = s->va_texcoord_aux_enabled[i];
+                g.tev_dirty = 1;
+            }
+        }
     }
 }

@@ -14,7 +14,7 @@
 // even the dedup compare on every glDraw* call is measurable on 268 MHz ARM11,
 // and the printf path through Citra's stdout is brutal.
 #ifndef NOVA_DIAG_DRAW_LIMIT
-#define NOVA_DIAG_DRAW_LIMIT 200
+#define NOVA_DIAG_DRAW_LIMIT 0
 #endif
 
 #if NOVA_DIAG_DRAW_LIMIT > 0
@@ -368,6 +368,10 @@ static uint8_t *fast_vbo_gpu_base(VBOSlot *vbo, GLuint offset, int bytes) {
 
 void novaDrawObjects(GLenum mode, GLsizei count) {
     if (count <= 0) return;
+    if (!nova_draw_target_complete()) {
+        gl_set_error(GL_INVALID_FRAMEBUFFER_OPERATION);
+        return;
+    }
     if (g.fast_vbo_id == 0 || g.fast_vbo_id >= NOVA_MAX_VBOS) return;
 
     VBOSlot *vbo = &g.vbos[g.fast_vbo_id];
@@ -391,6 +395,10 @@ void novaDrawObjects(GLenum mode, GLsizei count) {
 
 void novaDrawObjectsIndexed(GLenum mode, GLsizei count, const GLvoid *indices) {
     if (count <= 0) return;
+    if (!nova_draw_target_complete()) {
+        gl_set_error(GL_INVALID_FRAMEBUFFER_OPERATION);
+        return;
+    }
     if (g.fast_vbo_id == 0 || g.fast_vbo_id >= NOVA_MAX_VBOS) return;
 
     VBOSlot *vbo = &g.vbos[g.fast_vbo_id];

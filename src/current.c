@@ -12,6 +12,9 @@ static inline void update_packed_color() {
     uint32_t a = (uint32_t)(clampf(g.cur_color[3], 0.0f, 1.0f) * 255.0f + 0.5f);
     // Для вершинных буферов PICA ожидается порядок RGBA в памяти
     g.cur_color_packed = r | (gc << 8) | (b << 16) | (a << 24);
+    /* Under GL_COLOR_MATERIAL the current colour IS material state, so a colour
+     * change invalidates the hardware light environment built from it. */
+    if (g.color_material_enabled && g.lighting_enabled) g.light_dirty = 1;
 }
 
 // signed color -> (2c+1)/max then clamp to [0,1] becouse our framebuffer is
@@ -232,10 +235,28 @@ void glColor4usv(const GLushort *v) {
     if (v) glColor4us(v[0], v[1], v[2], v[3]);
 }
 
+/* glColorMaterial — selects which material components follow the current
+ * colour while GL_COLOR_MATERIAL is enabled. PICA cannot source material per
+ * vertex (the DMP driver folds material x light into per-light registers on the
+ * CPU, and citro3d's C3Di_LightMtlBlend does the same), so NovaGL resolves it
+ * per draw from g.cur_color — which is exactly right for the canonical
+ * "glColor3f(...); draw object" pattern. With a colour ARRAY bound the shade
+ * still comes out per draw rather than per vertex; that is a hardware limit,
+ * not an oversight. */
 void glColorMaterial(GLenum face, GLenum mode) {
-    (void) face;
-    (void) mode;
-    // no lighting in Nova so color material do nothing
+    switch (face) {
+        case GL_FRONT: case GL_BACK: case GL_FRONT_AND_BACK: break;
+        default: gl_set_error(GL_INVALID_ENUM); return;
+    }
+    switch (mode) {
+        case GL_EMISSION: case GL_AMBIENT: case GL_DIFFUSE:
+        case GL_SPECULAR: case GL_AMBIENT_AND_DIFFUSE: break;
+        default: gl_set_error(GL_INVALID_ENUM); return;
+    }
+    if (g.color_material_face == face && g.color_material_mode == mode) return;
+    g.color_material_face = face;
+    g.color_material_mode = mode;
+    if (g.color_material_enabled) g.light_dirty = 1;
 }
 
 /* glMaterial* — front material is the only one PICA could ever light (no
